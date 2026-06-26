@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+
+# TypeScript compiled output
+*.js.map
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Uploads (archivos temporales subidos al servidor)
+backend/uploads/
+
+# Archivos de salida generados por la plataforma
+*.dxf
+*.csv
+*.pdf
+
+# Archivos de entrada grandes (datos estructurales del proyecto)
+*.xlsx
+*.dwg
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
