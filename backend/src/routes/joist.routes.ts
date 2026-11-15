@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { currentModel, currentGroups } from './upload.routes.js';
 import { designJoists } from '../design/joist.designer.js';
 import { generateJoistPliegoDXF } from '../export/dxf.generator.js';
+import { convertDxfToDwg } from '../export/dwg-converter.js';
 import type { JoistConfig, JoistDesignResult } from '../types/joist.types.js';
 
 const router = Router();
@@ -97,7 +98,7 @@ router.get('/envelope/:joistId', (req: Request, res: Response): void => {
 });
 
 // ─── POST /api/joist/export/dxf ──────────────────────────────────────────────
-router.post('/export/dxf', (req: Request, res: Response): void => {
+router.post('/export/dxf', async (req: Request, res: Response): Promise<void> => {
   if (lastJoistResults.length === 0) {
     res.status(400).json({ error: 'No hay resultados de nervios. Ejecute el diseño primero.' });
     return;
@@ -107,10 +108,16 @@ router.post('/export/dxf', (req: Request, res: Response): void => {
     axisLabelsX?: Record<string, string>;
     axisLabelsY?: Record<string, string>;
   };
-  const dxf = generateJoistPliegoDXF(lastJoistResults, nameMap, axisLabelsX, axisLabelsY);
-  res.setHeader('Content-Type', 'application/dxf');
-  res.setHeader('Content-Disposition', 'attachment; filename="nervios_pliego.dxf"');
-  res.send(dxf);
+  try {
+    const dxf = generateJoistPliegoDXF(lastJoistResults, nameMap, axisLabelsX, axisLabelsY);
+    const dwg = await convertDxfToDwg(dxf);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="nervios_pliego.dwg"');
+    res.send(dwg);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Error desconocido';
+    res.status(500).json({ error: `Error generando DWG nervios: ${message}` });
+  }
 });
 
 export default router;

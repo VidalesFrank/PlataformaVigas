@@ -210,7 +210,8 @@ function buildBottomBars(
   const ld = computeDevLength(bar, fc, fy, false);  // barra inferior
 
   const supsForSplice = supports.map(s => ({ position: s.position, width: s.width }));
-  const spl = computeSplicePlan(L, ld, 'bot', supsForSplice);
+  // Corrida inferior continua con ganchos en ambos extremos
+  const spl = computeSplicePlan(L, ld, 'bot', supsForSplice, true, true);
 
   const run: JoistBarRun = {
     bar, count: n,
@@ -295,8 +296,11 @@ function buildTopBars(
 
       const runLen = adjTo - adjFrom;
       const supsForSplice = supports.map(s => ({ position: s.position, width: s.width }));
-      const spl = runLen > 9.0
-        ? computeSplicePlan(runLen, ld, 'top', supsForSplice)
+      // Material extra por ganchos (ver constantes en dxf.generator / commercial-splices)
+      const HOOK_EXTRA = 0.16;
+      const extra = (hookLeft ? HOOK_EXTRA : 0) + (hookRight ? HOOK_EXTRA : 0);
+      const spl = (runLen + extra) > 9.0
+        ? computeSplicePlan(runLen, ld, 'top', supsForSplice, hookLeft, hookRight)
         : { splicePts: [], lapLength: ld, pieces: [{ from: adjFrom, to: adjTo, length: r2(runLen), isSplice: false }] };
 
       bastones.push({

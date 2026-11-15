@@ -22,7 +22,7 @@ export function StepJoistExport() {
       const blob = await res.blob();
       const url  = URL.createObjectURL(blob);
       const a    = document.createElement('a');
-      a.href     = url; a.download = 'nervios.dxf'; a.click();
+      a.href     = url; a.download = 'nervios_pliego.dwg'; a.click();
       URL.revokeObjectURL(url);
     } catch { alert('Error descargando DXF de nervios'); }
     finally { setDownloading(false); }

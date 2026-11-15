@@ -324,19 +324,25 @@ function barLabel(num: number): string {
   return `#${num}`;
 }
 
-// ─── Longitud de desarrollo (NSR-10 C.25.5.2) en metros ───────────────────────
-// ld = (fy × ψt × ψe × ψs) / (1.1 × λ × √f'c) × db
+// ─── Longitud de desarrollo (NSR-10 C.12.2.2) en metros ───────────────────────
+//
+// Fórmula simplificada C.12.2.2:
+//   ld = (fy × ψt × ψe) / (coef × λ × √f'c) × db
+// donde
+//   coef = 2.1  para barras ≤ #6 (db ≤ 19 mm)
+//   coef = 1.7  para barras ≥ #7 (db ≥ 22 mm)
+// El factor ψs NO se aplica aquí — ya está implícito en los coeficientes 2.1/1.7.
 export function computeDevLength(
   bar: { diameter: number },
   fc: number,   // MPa
   fy: number,   // MPa
   isTop = false // barras en posición superior (ψt=1.3)
 ): number {
-  const db   = bar.diameter;       // mm
-  const psi_t = isTop ? 1.3 : 1.0; // factor posición (top bars = 1.3)
-  const psi_e = 1.0;               // sin recubrimiento epóxico
-  const psi_s = db <= 19 ? 0.8 : 1.0; // tamaño: ≤#6 = 0.8
-  const lambda = 1.0;              // concreto de peso normal
-  const ld_mm = (fy * psi_t * psi_e * psi_s) / (1.1 * lambda * Math.sqrt(fc)) * db;
-  return Math.max(0.30, ld_mm / 1000); // mínimo 300mm → metros
+  const db     = bar.diameter;       // mm
+  const psi_t  = isTop ? 1.3 : 1.0;  // factor posición (top bars = 1.3)
+  const psi_e  = 1.0;                // sin recubrimiento epóxico
+  const lambda = 1.0;                // concreto de peso normal
+  const coef   = db <= 19 ? 2.1 : 1.7;   // #6 y menores vs #7 y mayores
+  const ld_mm  = (fy * psi_t * psi_e) / (coef * lambda * Math.sqrt(fc)) * db;
+  return Math.max(0.30, ld_mm / 1000);   // mínimo 300 mm → metros
 }

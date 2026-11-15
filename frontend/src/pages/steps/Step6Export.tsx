@@ -22,7 +22,7 @@ export function Step6Export() {
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url; a.download = 'despiece_pliego.dxf'; a.click();
+      a.href = url; a.download = 'despiece_pliego.dwg'; a.click();
       URL.revokeObjectURL(url);
     } catch { alert('Error descargando DXF pliego'); }
     finally { setDownloading(''); }
@@ -50,7 +50,7 @@ export function Step6Export() {
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url; a.download = 'despiece_vigas.dxf'; a.click();
+      a.href = url; a.download = 'despiece_vigas.dwg'; a.click();
       URL.revokeObjectURL(url);
     } catch { alert('Error descargando DXF'); }
     finally { setDownloading(''); }

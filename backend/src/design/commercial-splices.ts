@@ -127,10 +127,18 @@ export function computeSplicePlan(
   lapLength: number,
   face:      'top' | 'bot',
   supports:  Support[] = [],
+  hookL:     boolean = true,
+  hookR:     boolean = true,
 ): SplicePlan {
 
-  // Caso trivial: la viga cabe en una sola barra comercial
-  if (L <= 9.05) {
+  // Material extra que consume un gancho estándar en una barra comercial de 9 m
+  // (vertical del doblez - inset horizontal). Debe sumarse a la longitud "recta"
+  // para verificar que la pieza cabe en la varilla.
+  const HOOK_EXTRA = 0.16;
+
+  // Caso trivial: la viga cabe en una sola barra comercial — PERO incluyendo ganchos
+  const totalExtra = (hookL ? HOOK_EXTRA : 0) + (hookR ? HOOK_EXTRA : 0);
+  if (L + totalExtra <= 9.05) {
     return {
       pieces:    [{ from: 0, to: L, length: r2(L), isSplice: false }],
       splicePts: [],
@@ -149,12 +157,19 @@ export function computeSplicePlan(
   let first = true;
 
   while (pos < L - 0.01) {
-    // Fin natural de la pieza actual (máximo 9 m)
-    const naturalEnd = Math.min(pos + 9.0, L);
+    // Primera pieza: tiene gancho izquierdo (si hookL)
+    // Última pieza: tiene gancho derecho (si hookR)
+    // Intermedias: sin ganchos (empalmadas en ambos extremos)
+    const hookExtraL = first && hookL ? HOOK_EXTRA : 0;
 
-    // ¿Última pieza?
-    if (naturalEnd >= L - 0.01) {
-      pieces.push({ from: pos, to: L, length: r2(L - pos), isSplice: !first });
+    // Fin natural de la pieza actual (máx 9 m de material = runLen + gancho izq)
+    const naturalEnd = Math.min(pos + 9.0 - hookExtraL, L);
+
+    // ¿Última pieza? (cabe lo que queda incluyendo gancho derecho)
+    const hookExtraR = hookR ? HOOK_EXTRA : 0;
+    const remainingLen = L - pos;
+    if (remainingLen + hookExtraL + hookExtraR <= 9.05) {
+      pieces.push({ from: pos, to: L, length: r2(remainingLen), isSplice: !first });
       break;
     }
 
@@ -164,25 +179,43 @@ export function computeSplicePlan(
     // La pieza actual debe tener al menos 0.5 m de longitud más el traslapo
     const minNext = pos + Math.max(0.5, lapLength * 0.4);
 
-    // Inicio del traslapo ajustado a la zona permitida más cercana.
-    // Límite superior: naturalEnd - lapLength garantiza que la pieza no supere 9 m.
-    const maxPieceEnd  = pos + 9.5;  // barra comercial máxima 9 m + 5 % tolerancia
-    const maxSpliceSt  = naturalEnd - lapLength;  // pieza ≤ naturalEnd = pos + 9 m
+    // Límite superior: la pieza no puede superar barra comercial (9 m + tolerancia)
+    // descontando el gancho izquierdo si lo tiene
+    const maxPieceEnd  = pos + 9.5 - hookExtraL;
+    const maxSpliceSt  = naturalEnd - lapLength;
 
     const rawSplice = zones.length > 0
       ? bestSpliceStart(candidateSplice, zones, lapLength, minNext, maxPieceEnd)
       : candidateSplice;
-    const spliceStart = Math.min(rawSplice, maxSpliceSt);
 
-    const pieceEnd = Math.min(spliceStart + lapLength, L);
+    // Validaciones estrictas antes de aceptar el empalme:
+    // 1. spliceStart debe estar al menos minNext más allá de pos
+    // 2. spliceStart + lapLength ≤ L (el traslapo no puede desbordar)
+    // 3. spliceStart < naturalEnd (debe quedar al menos un pedacito de empalme)
+    let spliceStart = Math.min(rawSplice, maxSpliceSt);
+    if (spliceStart < minNext) spliceStart = minNext;
+    if (spliceStart + lapLength > L - 0.01) {
+      // No cabe otro empalme: cerrar como última pieza
+      pieces.push({ from: pos, to: L, length: r2(L - pos), isSplice: !first });
+      break;
+    }
 
+    const pieceEnd = spliceStart + lapLength;
     pieces.push({ from: pos, to: pieceEnd, length: r2(pieceEnd - pos), isSplice: !first });
     splicePts.push(r3(spliceStart));
 
-    pos   = spliceStart;
+    // Validación de no-superposición temporal: la próxima pieza debe empezar
+    // después del inicio del traslapo (sí solapa físicamente, pero no en metadata)
+    const nextPos = spliceStart;
+    if (nextPos <= pos + 0.01) {
+      // No hay progreso: forzar cierre para evitar loop infinito
+      pieces.push({ from: pos, to: L, length: r2(L - pos), isSplice: !first });
+      break;
+    }
+    pos   = nextPos;
     first = false;
 
-    if (pieces.length > 25) break;   // protección contra bucle infinito
+    if (pieces.length > 25) break;
   }
 
   const pieceLens = pieces.map(p => p.length.toFixed(2)).join(' + ') + ' m';

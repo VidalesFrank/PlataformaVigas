@@ -3,6 +3,7 @@ import { currentModel, currentGroups } from './upload.routes.js';
 import { designBeam } from '../design/designer.js';
 import { buildGroupFromCustom } from '../design/beam-grouper.js';
 import { generateBeamDXF, generatePliegoDXF } from '../export/dxf.generator.js';
+import { convertDxfToDwg } from '../export/dwg-converter.js';
 import { generateMemoriaPDF } from '../export/memoria.generator.js';
 import type { ProjectConfig, BeamDesignResult } from '../types/index.js';
 
@@ -104,7 +105,12 @@ router.post('/', (req: Request, res: Response): void => {
       section:      r.beamGroup.section.name,
       totalLength:  r.beamGroup.totalLength,
       direction:    r.beamGroup.direction,
-      supports:     r.beamGroup.supports.map(s => ({ position: s.position, width: s.width, label: s.label })),
+      supports:     r.beamGroup.supports.map(s => ({
+        position: s.position, width: s.width, label: s.label,
+        isCantilever: s.isCantilever ?? false,
+      })),
+      cantileverLeft:  r.beamGroup.cantileverLeft,
+      cantileverRight: r.beamGroup.cantileverRight,
       flexureZones: r.flexureZones.map(z => ({
         label: z.label, Mu_pos: z.Mu_pos, Mu_neg: z.Mu_neg,
         As_req_top: z.As_req_top / 100, As_req_bot: z.As_req_bot / 100, As_min: z.As_min / 100,
@@ -167,7 +173,7 @@ router.get('/export/pdf', (_req: Request, res: Response): void => {
 });
 
 // ─── POST /api/design/export/dxf/pliego (layout filas de 40 m, piso a piso) ──
-router.post('/export/dxf/pliego', (req: Request, res: Response): void => {
+router.post('/export/dxf/pliego', async (req: Request, res: Response): Promise<void> => {
   if (lastDesignResults.length === 0) {
     res.status(400).json({ error: 'No hay resultados de diseño. Ejecute el diseño primero.' });
     return;
@@ -180,17 +186,18 @@ router.post('/export/dxf/pliego', (req: Request, res: Response): void => {
     };
     const mergedNames = { ...lastNameMap, ...receivedNames };
     const dxf = generatePliegoDXF(lastDesignResults, { x: axisLabelsX, y: axisLabelsY }, mergedNames);
+    const dwg = await convertDxfToDwg(dxf);
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', 'attachment; filename="despiece_pliego.dxf"');
-    res.send(Buffer.from(dxf, 'ascii'));
+    res.setHeader('Content-Disposition', 'attachment; filename="despiece_pliego.dwg"');
+    res.send(dwg);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Error desconocido';
-    res.status(500).json({ error: `Error generando DXF pliego: ${message}` });
+    res.status(500).json({ error: `Error generando DWG pliego: ${message}` });
   }
 });
 
 // ─── POST /api/design/export/dxf (con etiquetas de ejes) ─────────────────────
-router.post('/export/dxf', (req: Request, res: Response): void => {
+router.post('/export/dxf', async (req: Request, res: Response): Promise<void> => {
   if (lastDesignResults.length === 0) {
     res.status(400).json({ error: 'No hay resultados de diseño. Ejecute el diseño primero.' });
     return;
@@ -201,32 +208,33 @@ router.post('/export/dxf', (req: Request, res: Response): void => {
       axisLabelsY?: Record<string, string>;
       beamNames?: Record<string, string>;
     };
-    // Merge: frontend names take priority over backend-stored names
     const mergedNames = { ...lastNameMap, ...receivedNames };
     const dxf = generateBeamDXF(lastDesignResults, { x: axisLabelsX, y: axisLabelsY }, mergedNames);
+    const dwg = await convertDxfToDwg(dxf);
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', 'attachment; filename="despiece_vigas.dxf"');
-    res.send(Buffer.from(dxf, 'ascii'));
+    res.setHeader('Content-Disposition', 'attachment; filename="despiece_vigas.dwg"');
+    res.send(dwg);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Error desconocido';
-    res.status(500).json({ error: `Error generando DXF: ${message}` });
+    res.status(500).json({ error: `Error generando DWG: ${message}` });
   }
 });
 
 // ─── GET /api/design/export/dxf (sin etiquetas — compatibilidad) ──────────────
-router.get('/export/dxf', (_req: Request, res: Response): void => {
+router.get('/export/dxf', async (_req: Request, res: Response): Promise<void> => {
   if (lastDesignResults.length === 0) {
     res.status(400).json({ error: 'No hay resultados de diseño.' });
     return;
   }
   try {
     const dxf = generateBeamDXF(lastDesignResults, undefined, lastNameMap);
+    const dwg = await convertDxfToDwg(dxf);
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', 'attachment; filename="despiece_vigas.dxf"');
-    res.send(Buffer.from(dxf, 'ascii'));
+    res.setHeader('Content-Disposition', 'attachment; filename="despiece_vigas.dwg"');
+    res.send(dwg);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Error desconocido';
-    res.status(500).json({ error: `Error generando DXF: ${message}` });
+    res.status(500).json({ error: `Error generando DWG: ${message}` });
   }
 });
 

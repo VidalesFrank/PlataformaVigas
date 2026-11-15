@@ -1,191 +1,229 @@
 /**
- * Generador DXF — Despiece profesional NSR-10
- * Unidades: METROS | Viga visual: 2.10 m | X escala real
+ * Generador DXF profesional NSR-10
  *
- * Reglas de dibujo de barras:
- *  • UNA línea por grupo (corrida o bastón) sin importar cuántas barras
- *  • Texto de la barra VA SOBRE la línea, centrado en su longitud
- *  • Gancho a 90° donde la barra entra a la columna
- *  • Marca de corte donde el bastón termina
- *  • Fuente: Times New Roman
+ * Arquitectura:
+ *   · Unidades: metros nativos ($INSUNITS=6, sin escalado).
+ *   · Capas: convención CC_* (CivilCode).
+ *   · Vigas y nervios: geometría DIRECTA en model space (sin bloque contenedor).
+ *     Esto garantiza compatibilidad con copy/paste de AutoCAD.
+ *   · Bloques reutilizables para símbolos pequeños:
+ *       - CC_B_Eje:       círculo + ATTDEF LABEL
+ *       - CC_B_Estribo_A: óvalo (zona confinada) + ATTDEFs QTY, SPEC
+ *       - CC_B_Estribo_B: óvalo (zona central) + ATTDEFs QTY, SPEC
+ *   · Cotas como entidades DIMENSION tipo AcDbAlignedDimension (editables en AutoCAD).
+ *   · Columnas como HATCH solid.
+ *   · Barras longitudinales como LWPOLYLINE con ganchos integrados.
  */
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const Drawing = require('dxf-writer');
-import type { BeamDesignResult, BarRun } from '../types/index.js';
-import type { JoistDesignResult }        from '../types/joist.types.js';
+import type { BeamDesignResult, BarRun, StirrupZone } from '../types/index.js';
+import type { JoistDesignResult } from '../types/joist.types.js';
+import { DxfDocument, DxfBlock } from './dxf-core/index.js';
+import type { Pt, EntityOptions } from './dxf-core/index.js';
 
-// ─── Colores ACI ──────────────────────────────────────────────────────────────
-const C_VIG  = 84;   // verde oscuro  — viga
-const C_COL  = 30;   // naranja       — columnas
-const C_BAR  = 5;    // azul          — barras
-const C_TXT  = 1;    // rojo          — todos los textos y cotas
-const C_OVAL = 1;    // rojo          — óvalos de estribos
-const C_EJE  = 4;    // cian          — ejes numerados
-const C_MKO  = 84;   // verde oscuro  — marco título
+// ─── Canvas: proxy que aplica offset a todas las coordenadas ─────────────────
+// Permite reutilizar las funciones de dibujo con offsets distintos (para
+// posicionar vigas en diferentes partes del pliego sin BLOCK/INSERT).
+class Canvas {
+  constructor(private target: DxfDocument | DxfBlock, private ox: number, private oy: number) {}
+  private p(pt: Pt): Pt { return [pt[0] + this.ox, pt[1] + this.oy]; }
+  line(p1: Pt, p2: Pt, opts: EntityOptions = {}): this {
+    this.target.line(this.p(p1), this.p(p2), opts); return this;
+  }
+  lwpolyline(verts: { x: number; y: number; bulge?: number }[], opts: EntityOptions & { closed?: boolean; constantWidth?: number } = {}): this {
+    this.target.lwpolyline(verts.map(v => ({ x: v.x + this.ox, y: v.y + this.oy, bulge: v.bulge })), opts); return this;
+  }
+  text(pos: Pt, text: string, height: number, opts: EntityOptions & { style?: string; hAlign?: 'left'|'center'|'right'; vAlign?: 'base'|'bottom'|'middle'|'top'; rotation?: number } = {}): this {
+    this.target.text(this.p(pos), text, height, opts); return this;
+  }
+  insert(blockName: string, pos: Pt, opts: EntityOptions & { scaleX?: number; scaleY?: number; rotation?: number; attributes?: Record<string, string> } = {}): this {
+    this.target.insert(blockName, this.p(pos), opts); return this;
+  }
+  solid(p1: Pt, p2: Pt, p3: Pt, p4: Pt | undefined, opts: EntityOptions = {}): this {
+    this.target.solid(this.p(p1), this.p(p2), this.p(p3), p4 ? this.p(p4) : undefined, opts); return this;
+  }
+  hatch(boundary: Pt[], opts: EntityOptions & { patternName?: string; patternScale?: number; patternAngle?: number } = {}): this {
+    this.target.hatch(boundary.map(p => this.p(p)), opts); return this;
+  }
+  alignedDim(p1: Pt, p2: Pt, dimLinePos: Pt, opts: EntityOptions & { textOverride?: string; dimStyle?: string } = {}): this {
+    this.target.alignedDim(this.p(p1), this.p(p2), this.p(dimLinePos), opts); return this;
+  }
+}
 
-// ─── Alturas de texto (metros) ───────────────────────────────────────────────
-const TH     = 0.15;   // texto estándar
-const TH_BIG = 0.22;   // nombre viga "V-1"
+// ─── Capas CC_* (colores ACI) ────────────────────────────────────────────────
+const LAY = {
+  VIGAS:    'CC_VIGAS',          // contorno de viga (verde oscuro)
+  COL:      'CC_COLUMNAS',       // columnas (naranja)
+  REFUERZO: 'CC_REFUERZO',       // barras principales (azul)
+  COTAS:    'CC_COTAS',          // cotas (rojo)
+  EJES:     'CC_EJES',           // líneas de eje (dashdot, rojo)
+  CIRCULO_EJE: 'CC_CIRCULO_EJES',// círculos de eje (rojo)
+  ESTRIBOS: 'CC_ESTRIBOS',       // óvalos de estribos (rojo)
+  TEXTO:    'CC_TEXTO',          // textos generales (rojo)
+  TITULO:   'CC_TITULO',         // marco de título (verde oscuro)
+  PROYECCION: 'CC_PROYECCION',   // líneas auxiliares (dashed)
+} as const;
 
-// ─── Layout Y fijo (metros desde el origen del bloque) ───────────────────────
-const BEAM_H    = 2.10;              // altura visual de la viga en el plano
-const Y_BOT     = 1.10;              // cara inferior del rectángulo viga
-const Y_TOP     = Y_BOT + BEAM_H;   // = 3.20  cara superior
-const Y_DT      = Y_TOP + 0.20;     // = 3.40  cota vanos libres (0.20m sobre la viga)
-const Y_EJE     = Y_DT  + 0.30;     // = 3.70  centros círculos de eje (sobre la cota)
-const Y_DB1     = Y_BOT  - 0.30;    // = 0.80  cota col+vanos (abajo)
-const Y_DB2     = Y_BOT  - 0.55;    // = 0.55  cota total
-const TOTAL_H   = Y_EJE + 0.28;     // = 3.98  alto total del bloque
+const DIMSTYLE = 'CC_DIM';
+const DIMSTYLE_SPLICE = 'CC_DIM_SPLICE';   // texto centrado en la línea de cota (traslapos)
+const TEXTSTYLE = 'CC_TEXT';
 
-// ─── Posición de filas de barras DENTRO de la viga ───────────────────────────
-const BAR_OFF   = 0.14;   // offset desde cara interior hacia el centro de la viga
-const BAR_SEP   = 0.30;   // separación corrida→bastón (0.30 m como indicó el ingeniero)
-const LBL_OFF   = 0.10;   // distancia de la etiqueta a la línea de barra (más pegada)
-const PIECE_SEP = 0.05;   // separación visual entre piezas del traslapo (mínima)
+// ─── Alturas de texto (metros, antes del escalado) ───────────────────────────
+const TH     = 0.15;
+const TH_BIG = 0.22;
+
+// ─── Layout Y (metros) ────────────────────────────────────────────────────────
+const BEAM_H    = 2.10;
+const Y_BOT     = 1.10;
+const Y_TOP     = Y_BOT + BEAM_H;              // 3.20
+const Y_DT      = Y_TOP + 0.20;                // 3.40 — cotas superiores
+const Y_EJE     = Y_DT  + 0.30;                // 3.70 — centros círculos de eje
+const Y_DB1     = Y_BOT  - 0.30;               // 0.80 — cotas inferiores (apoyo+vanos)
+const Y_DB2     = Y_BOT  - 0.55;               // 0.55 — cota total
+const TOTAL_H   = Y_EJE + 0.28;                // 3.98
+
+// ─── Posición de filas de barras dentro de la viga ───────────────────────────
+const BAR_OFF_TOP = 0.25;            // distancia polyline refuerzo top al borde superior
+const BAR_OFF_BOT = 0.14;            // distancia polyline refuerzo bot al borde inferior
+const BAR_SEP     = 0.30;            // separación bastón ↔ barra base
+const LBL_OFF     = 0.00;            // baseline del texto justo sobre el polyline
+const PIECE_SEP   = 0.05;
+const HOOK_H      = 0.20;            // longitud del doblez vertical del gancho
+const HOOK_V      = 0.04;            // inset horizontal dentro del apoyo
 
 // ─── Bloque de título ─────────────────────────────────────────────────────────
-const TITLE_W = 2.20;  // ancho del bloque
+const TITLE_W = 2.20;
 
-// ─── Óvalos de estribos (más grandes para texto legible) ─────────────────────
-const OVAL_RX = 0.50;  // semi-eje X → ancho 1.00 m
-const OVAL_RY = 0.22;  // semi-eje Y → alto  0.44 m
+// ─── Óvalos de estribo ────────────────────────────────────────────────────────
+const OVAL_RX = 0.50;
+const OVAL_RY = 0.22;
 
-// ─── Helpers de texto ─────────────────────────────────────────────────────────
-function clean(s: string) {
-  return s.replace(/[·•]/g,'-').replace(/×/g,'x')
-          .replace(/['']/g,"'").replace(/[^\x00-\x7E]/g,'?');
-}
-function cxOf(s: string, h: number, cx: number) {
-  return cx - s.length * h * 0.54 / 2;
-}
-function cyOf(cy: number, h: number) { return cy - h * 0.38; }
+// ─── Layout pliego ────────────────────────────────────────────────────────────
+const PLIEGO_W      = 42.0;
+const PLIEGO_GAP_H  = 1.0;
+const PLIEGO_GAP_V  = 1.90;
+const PLIEGO_ROW_DY = BEAM_H + PLIEGO_GAP_V;    // 4.0
+const PLIEGO_STR_DY = 2.5;
 
-// ─── Wrapper dxf-writer ───────────────────────────────────────────────────────
-class DW {
-  d: typeof Drawing;
-
-  constructor() {
-    this.d = new Drawing();
-    this.d.setUnits('Meters');
-    [
-      ['VIG',  C_VIG ], ['COL', C_COL], ['BAR', C_BAR ],
-      ['TXT',  C_TXT ], ['OVAL',C_OVAL],['EJE', C_EJE ],
-      ['COTA', C_TXT ], ['MKO', C_MKO],
-    ].forEach(([n,c]) => this.d.addLayer(n as string, c as number, 'CONTINUOUS'));
-  }
-
-  lay(n: string) { this.d.setActiveLayer(n); return this; }
-  ln(x1:number, y1:number, x2:number, y2:number) { this.d.drawLine(x1,y1,x2,y2); return this; }
-  cr(x:number, y:number, r:number) { this.d.drawCircle(x,y,r); return this; }
-
-  // Texto centrado en (cx, cy) — cy es el centro visual
-  txC(cx:number, cy:number, h:number, txt:string, lay='TXT') {
-    this.d.setActiveLayer(lay);
-    this.d.drawText(cxOf(txt,h,cx), cyOf(cy,h), h, 0, clean(txt));
-    return this;
-  }
-
-  rect(x:number, y:number, w:number, h:number, lay:string) {
-    this.d.setActiveLayer(lay);
-    this.ln(x,y,x+w,y).ln(x+w,y,x+w,y+h).ln(x+w,y+h,x,y+h).ln(x,y+h,x,y);
-    return this;
-  }
-
-  // Relleno diagonal de columna
-  colFill(x:number, y:number, w:number, h:number) {
-    this.d.setActiveLayer('COL');
-    const sp = Math.min(w * 0.10, 0.06);
-    for (let d = sp; d < w+h; d += sp) {
-      const x1=x+Math.max(0,d-h), y1=y+Math.min(d,h);
-      const x2=x+Math.min(d,w),   y2=y+Math.max(0,d-w);
-      if (x1<x+w&&x2>x)
-        this.ln(Math.max(x,x1),Math.min(y+h,y1),Math.min(x+w,x2),Math.max(y,y2));
-    }
-    this.rect(x,y,w,h,'COL');
-    return this;
-  }
-
-  // Elipse con segmentos
-  ellipse(cx:number, cy:number, rx:number, ry:number) {
-    this.d.setActiveLayer('OVAL');
-    const N=36; let px=cx+rx, py=cy;
-    for (let i=1;i<=N;i++){
-      const a=(i/N)*2*Math.PI, nx=cx+rx*Math.cos(a), ny=cy+ry*Math.sin(a);
-      this.ln(px,py,nx,ny); px=nx; py=ny;
-    }
-    return this;
-  }
-
-  // Gancho a 90° correcto:
-  //   hSz = recubrimiento (segmento horizontal de entrada a la columna = 0.04m)
-  //   vSz = longitud real del gancho (≈ 12·db: para #6=0.23m, usar 0.20m visual)
-  hook(x:number, y:number, dir:'L'|'R', up:boolean, hSz=0.04, vSz=0.20) {
-    this.d.setActiveLayer('BAR');
-    const dx = dir==='R' ?  hSz : -hSz;  // entra hacia el interior de la columna
-    const dy = up        ? -vSz :  vSz;  // top→abajo (up=true→dy negativo), bot→arriba
-    this.ln(x, y, x+dx, y);              // segmento horizontal = recubrimiento
-    this.ln(x+dx, y, x+dx, y+dy);        // gancho 90° = longitud de doblez
-    return this;
-  }
-
-  // Marca de corte de bastón (≡ doble tick)
-  cut(x:number, y:number, sz=0.07) {
-    this.d.setActiveLayer('BAR');
-    this.ln(x,y-sz,x,y+sz)
-        .ln(x-sz*.5,y-sz*.8,x+sz*.5,y-sz*.8)
-        .ln(x-sz*.5,y+sz*.8,x+sz*.5,y+sz*.8);
-    return this;
-  }
-
-  // Cota horizontal con flechas y texto
-  cota(x1:number, yc:number, x2:number, lbl:string) {
-    if (Math.abs(x2-x1) < 0.01) return this;
-    this.d.setActiveLayer('COTA');
-    const tk=0.055, aw=0.05;
-    this.ln(x1,yc,x2,yc).ln(x1,yc-tk,x1,yc+tk).ln(x2,yc-tk,x2,yc+tk);
-    this.ln(x1,yc,x1+aw,yc+aw*.4).ln(x1,yc,x1+aw,yc-aw*.4);
-    this.ln(x2,yc,x2-aw,yc+aw*.4).ln(x2,yc,x2-aw,yc-aw*.4);
-    this.txC((x1+x2)/2, yc+TH*.65, TH, lbl, 'COTA');
-    return this;
-  }
-
-  // Genera el DXF con fuente Times New Roman, pesos de línea profesionales
-  toDxf(): string {
-    let dxf = this.d.toDxfString();
-    // Fuente Times New Roman
-    dxf = dxf.replace(/3\ntxt(\r?\n)/i, '3\nTimes New Roman$1');
-    // Contorno de viga: 0.70mm — máxima jerarquía visual
-    dxf = dxf.replace(/0\nLINE\n8\nVIG\n/g, '0\nLINE\n8\nVIG\n370\n70\n');
-    // Barras longitudinales: 0.60mm
-    dxf = dxf.replace(/0\nLINE\n8\nBAR\n/g, '0\nLINE\n8\nBAR\n370\n60\n');
-    // Columnas: 0.50mm
-    dxf = dxf.replace(/0\nLINE\n8\nCOL\n/g, '0\nLINE\n8\nCOL\n370\n50\n');
-    // Cotas y ejes: 0.18mm (fino)
-    dxf = dxf.replace(/0\nLINE\n8\nCOTA\n/g, '0\nLINE\n8\nCOTA\n370\n18\n');
-    dxf = dxf.replace(/0\nLINE\n8\nEJE\n/g,  '0\nLINE\n8\nEJE\n370\n18\n');
-    return dxf;
-  }
-}
-
-// ══════════════════════════════════════════════════════════════════════════════
-// PUNTO DE ENTRADA — genera el DXF completo de todas las vigas
-// ══════════════════════════════════════════════════════════════════════════════
-// Etiquetas de ejes asignadas por el usuario en la web
-// Key = coordenada global redondeada (2 decimales), Value = etiqueta (A,B,C / 1,2,3)
+// ─── Interfaces públicas ──────────────────────────────────────────────────────
 export interface AxisLabels {
-  x: Record<string, string>;  // ejes verticales (vigas en dirección X)
-  y: Record<string, string>;  // ejes horizontales (vigas en dirección Y)
+  x: Record<string, string>;
+  y: Record<string, string>;
 }
 
-// ─── Constantes layout pliego ─────────────────────────────────────────────────
-const PLIEGO_W      = 42.0;              // ancho disponible en metros
-const PLIEGO_GAP_H  = 1.0;              // espacio horizontal entre vigas (borde derecho → borde izquierdo)
-const PLIEGO_GAP_V  = 1.90;             // separación entre borde inferior de una fila y borde superior de la siguiente (entre rectángulos de viga)
-const PLIEGO_ROW_DY = BEAM_H + PLIEGO_GAP_V;  // = 2.10 + 1.90 = 4.0 m (step entre yOrig de filas consecutivas)
-const PLIEGO_STR_DY = 2.5;              // espacio extra entre pisos
+// ══════════════════════════════════════════════════════════════════════════════
+// SETUP: capas, estilos, bloques reutilizables
+// ══════════════════════════════════════════════════════════════════════════════
+function setupDocument(): DxfDocument {
+  const doc = new DxfDocument({
+    unitsScale: 1,            // sin escala — coordenadas nativas en metros
+    insUnits: 6,              // metros
+    textStyleDefault: TEXTSTYLE,
+    dimStyleDefault: DIMSTYLE,
+  });
 
-// ─── Layout pliego: filas de 40 m, agrupado piso a piso ──────────────────────
+  // Linetypes
+  doc.addLinetype({
+    name: 'DASHDOT',
+    description: '__ . __ . __ . __',
+    pattern: [0.5, -0.1, 0.001, -0.1],
+  });
+  doc.addLinetype({
+    name: 'DASHED2',
+    description: '_ _ _ _ _',
+    pattern: [0.25, -0.125],
+  });
+
+  // Layers (color ACI, lineweight 1/100 mm)
+  doc.addLayer({ name: LAY.VIGAS,       color: 3,  lineweight: 70 });   // verde oscuro, 0.70mm
+  doc.addLayer({ name: LAY.COL,         color: 40, lineweight: 50 });   // naranja
+  doc.addLayer({ name: LAY.REFUERZO,    color: 5,  lineweight: 60 });   // azul, 0.60mm
+  doc.addLayer({ name: LAY.COTAS,       color: 1,  lineweight: 18 });   // rojo, 0.18mm
+  doc.addLayer({ name: LAY.EJES,        color: 1,  linetype: 'DASHDOT', lineweight: 18 });
+  doc.addLayer({ name: LAY.CIRCULO_EJE, color: 3,  lineweight: 25 });
+  doc.addLayer({ name: LAY.ESTRIBOS,    color: 1,  lineweight: 25 });
+  doc.addLayer({ name: LAY.TEXTO,       color: 1,  lineweight: 18 });
+  doc.addLayer({ name: LAY.TITULO,      color: 3,  lineweight: 50 });
+  doc.addLayer({ name: LAY.PROYECCION,  color: 8,  linetype: 'DASHED2', lineweight: 13 });
+
+  // Text style
+  doc.addTextStyle({ name: TEXTSTYLE, font: 'romans.shx', fixedHeight: 0 });
+
+  // Dim style estándar (texto encima de la línea)
+  doc.addDimStyle({
+    name: DIMSTYLE,
+    textStyle: TEXTSTYLE,
+    textHeight: 0.125,
+    arrowSize: 0.10,
+    extensionLineOffset: 0.03,
+    extensionLineExtension: 0.08,
+    dimLineGap: 0.04,
+    decimals: 2,
+    scaleFactor: 1,
+    textColor: 1,
+    lineColor: 1,
+  });
+  // Dim style para traslapos (texto centrado sobre la línea)
+  doc.addDimStyle({
+    name: DIMSTYLE_SPLICE,
+    textStyle: TEXTSTYLE,
+    textHeight: 0.125,
+    arrowSize: 0.10,
+    extensionLineOffset: 0.03,
+    extensionLineExtension: 0.08,
+    dimLineGap: 0.04,
+    decimals: 2,
+    scaleFactor: 1,
+    textColor: 1,
+    lineColor: 1,
+    textVerticalAlign: 'centered',
+  });
+
+  // Bloques reutilizables
+  defineEjeBlock(doc);
+  defineEstriboBlock(doc, 'CC_B_Estribo_A');
+  defineEstriboBlock(doc, 'CC_B_Estribo_B');
+
+  return doc;
+}
+
+// ─── CC_B_Eje: círculo con ATTDEF LABEL centrado ─────────────────────────────
+function defineEjeBlock(doc: DxfDocument): void {
+  const R = 0.18;
+  const block = doc.addBlock('CC_B_Eje');
+  block.circle([0, 0], R, { layer: LAY.CIRCULO_EJE });
+  block.attDef('LABEL', 'Etiqueta eje', '1', [0, 0], TH, {
+    layer: LAY.EJES,
+    style: TEXTSTYLE,
+    hAlign: 'center',
+    vAlign: 'middle',
+  });
+}
+
+// ─── CC_B_Estribo_A/B: óvalo con ATTDEFs QTY y SPEC apilados ─────────────────
+function defineEstriboBlock(doc: DxfDocument, name: string): void {
+  const block = doc.addBlock(name);
+  // Óvalo de 36 vértices alrededor del origen
+  const N = 36;
+  const verts = Array.from({ length: N }, (_, i) => {
+    const a = (i / N) * 2 * Math.PI;
+    return { x: OVAL_RX * Math.cos(a), y: OVAL_RY * Math.sin(a) };
+  });
+  block.lwpolyline(verts, { layer: LAY.ESTRIBOS, closed: true });
+
+  // Dos líneas de texto: cantidad arriba, especificación abajo
+  const ESTR_TH = 0.10;
+  const halfSep = ESTR_TH * 0.75;
+  block.attDef('QTY', 'Cantidad',       '0 est.',   [0,  halfSep], ESTR_TH, {
+    layer: LAY.ESTRIBOS, style: TEXTSTYLE, hAlign: 'center', vAlign: 'middle',
+  });
+  block.attDef('SPEC', 'Especificación', '#3@10cm', [0, -halfSep], ESTR_TH, {
+    layer: LAY.ESTRIBOS, style: TEXTSTYLE, hAlign: 'center', vAlign: 'middle',
+  });
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PUNTO DE ENTRADA — generatePliegoDXF (varias vigas en pliego)
+// ══════════════════════════════════════════════════════════════════════════════
 export function generatePliegoDXF(
   results: BeamDesignResult[],
   axisLabels?: Partial<AxisLabels>,
@@ -199,56 +237,53 @@ export function generatePliegoDXF(
     return a.beamGroup.axisValue - b.beamGroup.axisValue;
   });
 
-  // Agrupar por piso manteniendo el orden del sort
   const storyGroups: { story: string; beams: BeamDesignResult[] }[] = [];
   for (const r of sorted) {
     const last = storyGroups[storyGroups.length - 1];
-    if (last && last.story === r.beamGroup.story) {
-      last.beams.push(r);
-    } else {
-      storyGroups.push({ story: r.beamGroup.story, beams: [r] });
-    }
+    if (last && last.story === r.beamGroup.story) last.beams.push(r);
+    else storyGroups.push({ story: r.beamGroup.story, beams: [r] });
   }
 
-  const dw = new DW();
+  const doc = setupDocument();
   let yBase = 0;
   let idx   = 1;
 
   for (const { story, beams } of storyGroups) {
-    // Etiqueta del piso y línea separadora ENCIMA de la primera fila
-    const labelY = yBase + TOTAL_H + 0.50;
-    dw.txC(PLIEGO_W / 2, labelY, 0.30, story, 'TXT');
-    dw.lay('COTA').ln(0, labelY - 0.18, PLIEGO_W, labelY - 0.18);
-
     let rowY = yBase;
     let curX = 0;
-
     for (const beam of beams) {
+      const beamName = nameMap?.[beam.beamGroupId];
       const bW = TITLE_W + beam.beamGroup.totalLength;
-
-      // Si no cabe en la fila actual y la fila ya tiene vigas → nueva fila
       if (curX > 0 && curX + bW > PLIEGO_W) {
-        curX  = 0;
+        curX = 0;
         rowY -= PLIEGO_ROW_DY;
       }
-
-      drawBeam(dw, beam, curX, rowY, idx++, axisLabels, nameMap);
+      // Dibujar DIRECTO en model space con offset (curX, rowY)
+      const canvas = new Canvas(doc, curX, rowY);
+      drawBeamIntoBlock(canvas, beam, idx, beamName, axisLabels);
       curX += bW + PLIEGO_GAP_H;
+      idx++;
     }
-
-    // Posición de inicio del siguiente piso
+    // Etiqueta del piso ENCIMA de la primera fila
+    const labelY = yBase + TOTAL_H + 0.50;
+    doc.text([PLIEGO_W / 2, labelY], story, 0.30, {
+      layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+    });
+    doc.line([0, labelY - 0.18], [PLIEGO_W, labelY - 0.18], { layer: LAY.COTAS });
     yBase = rowY - PLIEGO_ROW_DY - PLIEGO_STR_DY;
   }
 
-  return dw.toDxf();
+  return doc.toDxf();
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// PUNTO DE ENTRADA — generateBeamDXF (una fila por viga)
+// ══════════════════════════════════════════════════════════════════════════════
 export function generateBeamDXF(
   results: BeamDesignResult[],
   axisLabels?: Partial<AxisLabels>,
   nameMap?: Record<string, string>,
 ): string {
-  // Ordenar: por piso → dirección X antes que Y → posición axisValue
   const sorted = [...results].sort((a, b) => {
     const sa = a.beamGroup.story.localeCompare(b.beamGroup.story);
     if (sa !== 0) return sa;
@@ -257,171 +292,257 @@ export function generateBeamDXF(
     return a.beamGroup.axisValue - b.beamGroup.axisValue;
   });
 
-  const dw = new DW();
+  const doc = setupDocument();
   let yBase = 0;
   for (let i = 0; i < sorted.length; i++) {
-    drawBeam(dw, sorted[i], 0, yBase, i + 1, axisLabels, nameMap);
+    const name = nameMap?.[sorted[i].beamGroupId];
+    const canvas = new Canvas(doc, 0, yBase);
+    drawBeamIntoBlock(canvas, sorted[i], i + 1, name, axisLabels);
     yBase -= TOTAL_H + 0.55;
   }
-  return dw.toDxf();
+  return doc.toDxf();
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// DIBUJO COMPLETO DE UNA VIGA
+// drawBeamIntoBlock — dibuja una viga COMPLETA dentro del bloque dado
+// Coordenadas LOCALES: origen (0,0) = esquina inferior izq del bloque
 // ══════════════════════════════════════════════════════════════════════════════
-function drawBeam(dw: DW, res: BeamDesignResult, xOrig:number, yOrig:number, idx:number, axisLabels?: Partial<AxisLabels>, nameMap?: Record<string, string>): void {
-  const { beamGroup:g, shear, longitudinalLayout:layout, config } = res;
-  const Lm  = g.totalLength;
+function drawBeamIntoBlock(
+  block: Canvas,
+  res: BeamDesignResult,
+  idx: number,
+  beamName: string | undefined,
+  axisLabels?: Partial<AxisLabels>,
+): void {
+  const { beamGroup: g, shear, longitudinalLayout: layout } = res;
+  const Lm = g.totalLength;
   const loM = shear.confinedLength;
 
-  const xT  = xOrig + TITLE_W;      // inicio del haz en X
-  const yBB = yOrig + Y_BOT;        // cara inferior del rectángulo viga
-  const yBT = yOrig + Y_TOP;        // cara superior
+  const xT  = TITLE_W;
+  const yBB = Y_BOT;
+  const yBT = Y_TOP;
   const yMid = (yBB + yBT) / 2;
 
-  // Apoyos en coordenadas absolutas
   const sups = g.supports.map(s => ({
     xL: xT + s.position,
     xR: xT + s.position + s.width,
     xC: xT + s.position + s.width / 2,
     w:  s.width,
+    isCantilever: s.isCantilever ?? false,
+    label: s.label,
   }));
 
-  // ── 1. BLOQUE DE TÍTULO ────────────────────────────────────────────────────
-  const beamName = nameMap?.[res.beamGroupId];
-  drawTitle(dw, xOrig, yOrig, g, config, idx, beamName);
+  // ── 1. Bloque de título ──────────────────────────────────────────────────
+  drawTitleBlock(block, 0, g, idx, beamName);
 
-  // ── 2. EJES: círculo + número/etiqueta real (sin cruz interior) ──────────
-  const yEje = yOrig + Y_EJE;
-  dw.d.setActiveLayer('EJE');
+  // ── 2. Ejes (INSERT CC_B_Eje) solo para apoyos reales ────────────────────
+  // Una sola línea de eje continua cruzando toda la altura del despiece,
+  // desde debajo del borde inferior hasta la base del círculo del eje arriba.
   for (let i = 0; i < sups.length; i++) {
-    const xe = sups[i].xC, R = 0.18;
-
-    // Etiqueta real asignada por el usuario, o número secuencial como fallback
-    const axisLbl = resolveAxisLabel(i, g, axisLabels) ?? String(i + 1);
-
-    // Línea de eje desde la viga hasta el círculo (y desde abajo)
-    dw.ln(xe, yBT + 0.03, xe, yEje - R);
-    dw.ln(xe, yBB,        xe, yBB - 0.08);
-
-    // Círculo de eje — SIN cruz interior (eliminada por solicitud del usuario)
-    dw.cr(xe, yEje, R);
-
-    // Etiqueta del eje centrada en el círculo
-    dw.txC(xe, yEje, TH, axisLbl, 'EJE');
+    if (sups[i].isCantilever) continue;
+    const xe = sups[i].xC;
+    const label = resolveAxisLabel(i, g, axisLabels) ?? String(i + 1);
+    block.line([xe, yBB - 0.30], [xe, Y_EJE - 0.18], { layer: LAY.EJES });
+    block.insert('CC_B_Eje', [xe, Y_EJE], { attributes: { LABEL: label } });
   }
 
-  // ── 3. VIGA: CONTORNO (línea más gruesa para jerarquía visual) ───────────
-  // Dibujar el rectángulo de la viga con mayor grosor
-  dw.d.setActiveLayer('VIG');
-  dw.ln(xT,    yBB,    xT+Lm, yBB   );  // cara inferior
-  dw.ln(xT,    yBT,    xT+Lm, yBT   );  // cara superior
-  dw.ln(xT,    yBB,    xT,    yBT   );  // cara izquierda
-  dw.ln(xT+Lm, yBB,    xT+Lm, yBT   );  // cara derecha
+  // ── 3. Contorno de viga como LWPOLYLINE cerrada ──────────────────────────
+  block.lwpolyline([
+    { x: xT,      y: yBB },
+    { x: xT + Lm, y: yBB },
+    { x: xT + Lm, y: yBT },
+    { x: xT,      y: yBT },
+  ], { layer: LAY.VIGAS, closed: true });
 
-  // ── 4. COLUMNAS con etiqueta C1, C2… ─────────────────────────────────────
-  for (let i = 0; i < sups.length; i++) {
-    const s = sups[i];
-    dw.colFill(s.xL, yBB, s.w, BEAM_H);
+  // ── 4. Columnas como HATCH (solo apoyos reales) ──────────────────────────
+  for (const s of sups) {
+    if (s.isCantilever) continue;
+    block.hatch(
+      [[s.xL, yBB], [s.xR, yBB], [s.xR, yBT], [s.xL, yBT]],
+      { layer: LAY.COL, patternName: 'ANSI31', patternScale: 0.05, patternAngle: 45 },
+    );
+    // Contorno de la columna encima del hatch
+    block.lwpolyline([
+      { x: s.xL, y: yBB },
+      { x: s.xR, y: yBB },
+      { x: s.xR, y: yBT },
+      { x: s.xL, y: yBT },
+    ], { layer: LAY.COL, closed: true });
   }
 
-  // ── 5. BARRAS LONGITUDINALES ──────────────────────────────────────────────
-  // La función recibe el layout (barras ya ordenadas: corridas primero)
-  drawBarRuns(dw, layout.topBars,    xT, Lm, yBT, 'top');
-  drawBarRuns(dw, layout.bottomBars, xT, Lm, yBB, 'bot');
+  // ── 5. Barras longitudinales ──────────────────────────────────────────────
+  const axisCenters = sups.filter(s => !s.isCantilever).map(s => s.xC);
+  drawBarRuns(block, layout.topBars,    xT, Lm, yBT, 'top', axisCenters);
+  drawBarRuns(block, layout.bottomBars, xT, Lm, yBB, 'bot', axisCenters);
 
-  // ── 6. ÓVALOS DE ESTRIBOS ────────────────────────────────────────────────
-  drawOvals(dw, sups, yMid, loM, shear.zones);
+  // ── 6. Óvalos de estribos ────────────────────────────────────────────────
+  drawStirrupOvals(block, sups, yMid, loM, shear.zones);
 
-  // ── 7. COTAS SUPERIORES (0.15m sobre la viga, sin línea de referencia) ───
-  const yCT = yOrig + Y_DT;
-  // NOTA: no se dibuja la línea horizontal de referencia (eliminada por el usuario)
-  for (let i = 0; i < sups.length-1; i++) {
-    dw.cota(sups[i].xR, yCT, sups[i+1].xL,
-      `${(sups[i+1].xL - sups[i].xR).toFixed(2)}`);
+  // ── 7. Cotas superiores (DIMENSIONs reales) ─────────────────────────────
+  for (let i = 0; i < sups.length - 1; i++) {
+    const span = sups[i + 1].xL - sups[i].xR;
+    if (span < 0.15) continue;
+    block.alignedDim(
+      [sups[i].xR, Y_DT], [sups[i + 1].xL, Y_DT],
+      [(sups[i].xR + sups[i + 1].xL) / 2, Y_DT + 0.15],
+      { layer: LAY.COTAS, dimStyle: DIMSTYLE },
+    );
   }
 
-  // ── 8. COTAS INFERIORES ───────────────────────────────────────────────────
-  const yC1 = yOrig + Y_DB1;
-  const yC2 = yOrig + Y_DB2;
-  const S = sups;
-  dw.cota(xT, yC1, S[0].xC, `${(S[0].w/2).toFixed(2)}`);
-  for (let i = 0; i < S.length-1; i++) {
-    if (i > 0) dw.cota(S[i].xL, yC1, S[i].xC, `${(S[i].w/2).toFixed(2)}`);
-    dw.cota(S[i].xR, yC1, S[i+1].xL,
-      `${(S[i+1].xL - S[i].xR).toFixed(2)}`);
-    dw.cota(S[i+1].xL, yC1, S[i+1].xC, `${(S[i+1].w/2).toFixed(2)}`);
-  }
-  dw.cota(S[S.length-1].xC, yC1, xT+Lm, `${(S[S.length-1].w/2).toFixed(2)}`);
-  dw.cota(xT, yC2, xT+Lm, `${Lm.toFixed(2)} m`);
+  // ── 8. Cotas inferiores (voladizos + apoyos + vanos) ────────────────────
+  drawBottomDimensions(block, sups, xT, Lm);
 
-  // ── 9. ETIQUETAS DE COLUMNA (C1, C2…) bajo cada apoyo ────────────────────
-  dw.d.setActiveLayer('COTA');
-  sups.forEach((s, i) => {
-    const bCm = Math.round(s.w * 100);
-    // Etiqueta con número de eje y sección de la columna
-    dw.txC(s.xC, yOrig + Y_DB2 - TH * 1.3, TH * 0.85, `C${i+1} (b=${bCm}cm)`, 'COTA');
-  });
+  // ── 9. Cota total ────────────────────────────────────────────────────────
+  block.alignedDim(
+    [xT, Y_DB2], [xT + Lm, Y_DB2],
+    [xT + Lm / 2, Y_DB2 - 0.15],
+    { layer: LAY.COTAS, dimStyle: DIMSTYLE, textOverride: `${Lm.toFixed(2)} m` },
+  );
+
+  // ── 10. Etiquetas de voladizo (si aplica) ────────────────────────────────
+  if (g.cantileverLeft > 0.01) {
+    const xL = xT + g.cantileverLeft / 2;
+    block.text([xL, yBT + 0.08], `VOLADIZO L=${g.cantileverLeft.toFixed(2)} m`,
+      TH * 0.9, { layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center' });
+  }
+  if (g.cantileverRight > 0.01) {
+    const xR = xT + Lm - g.cantileverRight / 2;
+    block.text([xR, yBT + 0.08], `VOLADIZO L=${g.cantileverRight.toFixed(2)} m`,
+      TH * 0.9, { layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center' });
+  }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// BARRAS: UNA LÍNEA POR GRUPO, CORRIDAS CON PIEZAS SEPARADAS Y TRASLAPO CLARO
+// Barras: UNA LWPOLYLINE por grupo (ganchos integrados)
 // ══════════════════════════════════════════════════════════════════════════════
-// Dirección "hacia el centro" desde una cara de la viga
-function towardCenter(face: 'top'|'bot'): number { return face === 'top' ? -1 : +1; }
-
 function drawBarRuns(
-  dw: DW,
-  runs: import('../types/index.js').BarRun[],
+  block: Canvas,
+  runs: BarRun[],
   xT: number, Lm: number,
   yFace: number,
-  face: 'top'|'bot',
+  face: 'top' | 'bot',
+  axisCenters: number[] = [],                 // xC de apoyos reales (sin cantilevers)
 ): void {
-  const tc     = towardCenter(face);   // +1 para bot, -1 para top
+  const tc = face === 'top' ? -1 : +1;       // dirección hacia el centro de la viga
   const hookUp = face === 'bot';
 
-  runs.forEach((run, _idx) => {
-    const baseY = face === 'top' ? yFace - BAR_OFF : yFace + BAR_OFF;
+  runs.forEach((run) => {
+    const baseY = face === 'top' ? yFace - BAR_OFF_TOP : yFace + BAR_OFF_BOT;
     const y     = run.isBase ? baseY : baseY + tc * BAR_SEP;
 
     if (run.isBase && run.pieces && run.pieces.length > 1) {
-      drawCorridaWithSplices(dw, run, xT, y, Lm, hookUp, tc);
+      drawBarWithSplices(block, run, xT, y, Lm, hookUp, tc);
     } else {
-      // ── BASTÓN u otra barra ────────────────────────────────────────────────
-      const x1 = xT + run.from;
-      const x2 = xT + run.to;
-
-      dw.d.setActiveLayer('BAR');
-      dw.ln(x1, y, x2, y);
-
-      const useHookL = run.hookLeft  ?? (run.from < 0.05);
-      const useHookR = run.hookRight ?? (run.to > Lm - 0.05);
-      if (useHookL) dw.hook(x1, y, 'R', !hookUp);
-      else          dw.cut(x1, y);
-      if (useHookR) dw.hook(x2, y, 'L', !hookUp);
-      else          dw.cut(x2, y);
-
-      // Etiqueta ENCIMA de la barra (hacia el interior de la viga)
-      const xMid = (x1 + x2) / 2;
-      const yLbl = y + tc * LBL_OFF;   // LBL_OFF = 0.17 m
-      dw.txC(xMid, yLbl, TH, run.label, 'TXT');
+      drawSingleBar(block, run, xT, y, Lm, hookUp, tc);
+      // Para refuerzo adicional (bastón) dibujar cotas al eje más cercano
+      if (!run.isBase && axisCenters.length > 0) {
+        drawBastonAxisDims(block, run, xT, y, axisCenters);
+      }
     }
   });
 }
 
-// ─── Corrida: piezas separadas, etiqueta "N#D X.XX m" encima de cada pieza ───
+// ─── Cotas de referencia para bastones: distancias a los ejes cubiertos ──────
 //
-// Layout:
-//  Pieza 1: ─────────────9.00m──────────────▌    (etiqueta: "4#6  9.00 m")
-//  Pieza 2:           ▌──────────9.00m──────────────▌  (etiqueta: "4#6  9.00 m")
-//  Pieza 3:                    ▌────4.76m────  (etiqueta: "4#6  4.76 m")
+// Para un bastón que abarca desde x1 a x2, encuentra el eje más a la izquierda
+// Y el más a la derecha dentro del rango. Dibuja:
+//   x1 → primer eje (extensión izquierda del bastón respecto al eje)
+//   último eje → x2 (extensión derecha)
+// Si el bastón no cubre ningún eje (poco común), no dibuja nada.
 //
-//  Cada pieza va desplazada PIECE_SEP hacia el interior para que se vean
-//  los tres niveles. Los corchetes de traslapo ocupan el espacio entre niveles.
-//
-function drawCorridaWithSplices(
-  dw: DW,
-  run: import('../types/index.js').BarRun,
+function drawBastonAxisDims(
+  block: Canvas,
+  run: BarRun,
+  xT: number, y: number,
+  axisCenters: number[],
+): void {
+  const x1 = xT + run.from;
+  const x2 = xT + run.to;
+  const inside = axisCenters.filter(xc => xc >= x1 && xc <= x2).sort((a, b) => a - b);
+  if (inside.length === 0) return;
+
+  const firstAxis = inside[0];
+  const lastAxis  = inside[inside.length - 1];
+
+  // La cota va 0.15 m DEBAJO del polyline (al lado opuesto al label)
+  const yDim = y - 0.15;
+
+  if (firstAxis - x1 > 0.10) {
+    block.alignedDim(
+      [x1, y], [firstAxis, y],
+      [(x1 + firstAxis) / 2, yDim],
+      { layer: LAY.COTAS, dimStyle: DIMSTYLE_SPLICE, textOverride: (firstAxis - x1).toFixed(2) },
+    );
+  }
+  if (x2 - lastAxis > 0.10) {
+    block.alignedDim(
+      [lastAxis, y], [x2, y],
+      [(lastAxis + x2) / 2, yDim],
+      { layer: LAY.COTAS, dimStyle: DIMSTYLE_SPLICE, textOverride: (x2 - lastAxis).toFixed(2) },
+    );
+  }
+}
+
+// ─── Una sola barra (corrida sin empalme o bastón) como LWPOLYLINE ───────────
+function drawSingleBar(
+  block: Canvas,
+  run: BarRun,
+  xT: number, y: number, Lm: number,
+  hookUp: boolean, tc: number,
+): void {
+  const x1 = xT + run.from;
+  const x2 = xT + run.to;
+  const useHookL = run.hookLeft  ?? (run.from < 0.05);
+  const useHookR = run.hookRight ?? (run.to > Lm - 0.05);
+  const hookDy = hookUp ? +HOOK_H : -HOOK_H;
+
+  const verts: { x: number; y: number }[] = [];
+  if (useHookL) {
+    verts.push({ x: x1 + HOOK_V, y: y + hookDy });
+    verts.push({ x: x1 + HOOK_V, y });
+  } else {
+    verts.push({ x: x1, y });
+  }
+  if (useHookR) {
+    verts.push({ x: x2 - HOOK_V, y });
+    verts.push({ x: x2 - HOOK_V, y: y + hookDy });
+  } else {
+    verts.push({ x: x2, y });
+  }
+
+  block.lwpolyline(verts, { layer: LAY.REFUERZO });
+
+  // Etiqueta con la longitud REAL del polyline (incluye ganchos)
+  // SIEMPRE por encima del polyline — vAlign:'bottom' → gap de LBL_OFF al polyline
+  const actualLen = polylineLength(verts);
+  const label = relabelWithLength(run.label, actualLen);
+  const xMid = (x1 + x2) / 2;
+  const yLbl = y + LBL_OFF;
+  block.text([xMid, yLbl], label, TH, {
+    layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center', vAlign: 'bottom',
+  });
+}
+
+// ─── Suma de longitudes de segmentos de una polilínea ────────────────────────
+function polylineLength(verts: { x: number; y: number }[]): number {
+  let L = 0;
+  for (let i = 0; i < verts.length - 1; i++) {
+    const dx = verts[i + 1].x - verts[i].x;
+    const dy = verts[i + 1].y - verts[i].y;
+    L += Math.hypot(dx, dy);
+  }
+  return L;
+}
+
+// ─── Reemplaza el "L=X.XX m" dentro del label con la longitud real ───────────
+function relabelWithLength(label: string, realLen: number): string {
+  return label.replace(/L=\d+\.\d+\s*m/, `L=${realLen.toFixed(2)} m`);
+}
+
+// ─── Barra corrida con empalmes (piezas alternadas en zigzag) ────────────────
+function drawBarWithSplices(
+  block: Canvas,
+  run: BarRun,
   xT: number, yBase: number, Lm: number,
   hookUp: boolean, tc: number,
 ): void {
@@ -430,208 +551,232 @@ function drawCorridaWithSplices(
   const lap       = run.lapLength ?? 0;
   const nBar      = run.count;
   const barNum    = run.bar.number;
-  const tk        = TH * 0.60;   // alto del tick de extremo de pieza
+  const hookDy    = hookUp ? +HOOK_H : -HOOK_H;
 
-  // Corridas intercaladas: pieza 0 en nivel base, pieza 1 en nivel +PIECE_SEP,
-  // pieza 2 vuelve al nivel base, pieza 3 sube otra vez → patrón zigzag
   pieces.forEach((piece, i) => {
     const x1 = xT + piece.from;
     const x2 = xT + piece.to;
-    // i par → nivel base  |  i impar → nivel desplazado (hacia interior)
-    const yP  = yBase + tc * (i % 2) * PIECE_SEP;
+    const yP = yBase + tc * (i % 2) * PIECE_SEP;
 
-    // ─ Línea de la pieza ──────────────────────────────────────────────────────
-    dw.d.setActiveLayer('BAR');
-    dw.ln(x1, yP, x2, yP);
+    const useHookL = piece.from < 0.02;
+    const useHookR = piece.to > Lm - 0.02;
 
-    // ─ Extremos: gancho o tick ────────────────────────────────────────────────
-    if (piece.from < 0.02) dw.hook(x1, yP, 'R', !hookUp);
-    else { dw.d.setActiveLayer('BAR'); dw.ln(x1, yP-tk, x1, yP+tk); }
+    const verts: { x: number; y: number }[] = [];
+    if (useHookL) {
+      verts.push({ x: x1 + HOOK_V, y: yP + hookDy });
+      verts.push({ x: x1 + HOOK_V, y: yP });
+    } else {
+      verts.push({ x: x1, y: yP });
+    }
+    if (useHookR) {
+      verts.push({ x: x2 - HOOK_V, y: yP });
+      verts.push({ x: x2 - HOOK_V, y: yP + hookDy });
+    } else {
+      verts.push({ x: x2, y: yP });
+    }
+    block.lwpolyline(verts, { layer: LAY.REFUERZO });
 
-    if (piece.to > Lm - 0.02) dw.hook(x2, yP, 'L', !hookUp);
-    else { dw.d.setActiveLayer('BAR'); dw.ln(x2, yP-tk, x2, yP+tk); }
-
-    // ─ Etiqueta "N#D  X.XX m" encima de la pieza (hacia el interior de la viga)
+    // Label con longitud REAL del polyline (siempre encima, gap LBL_OFF)
+    const actualLen = polylineLength(verts);
     const xMidPiece = (x1 + x2) / 2;
-    const yLblPiece = yP + tc * LBL_OFF;
-    dw.txC(xMidPiece, yLblPiece, TH, `${nBar}#${barNum}  ${piece.length.toFixed(2)} m`, 'TXT');
+    const yLblPiece = yP + LBL_OFF;
+    block.text([xMidPiece, yLblPiece],
+      `${nBar}#${barNum}  L=${actualLen.toFixed(2)} m`, TH,
+      { layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center', vAlign: 'bottom' });
   });
 
-  // ─── Corchetes de traslapo — en el espacio entre los dos niveles de barras ──
-  splicePts.forEach((splicePt, si) => {
-    const xs   = xT + splicePt;
-    const xe   = xs + lap;
-    // Las piezas si e si+1 alternan entre nivel 0 y nivel PIECE_SEP
-    const yA   = yBase + tc * (si % 2)       * PIECE_SEP;  // nivel de pieza si
-    const yB   = yBase + tc * ((si + 1) % 2) * PIECE_SEP;  // nivel de pieza si+1
-    const yMid = (yA + yB) / 2;
-    const bH   = Math.abs(yB - yA) * 0.42;
-
-    dw.d.setActiveLayer('TXT');
-    dw.ln(xs, yMid - bH, xs, yMid + bH);    // vertical izq
-    dw.ln(xe, yMid - bH, xe, yMid + bH);    // vertical der
-    dw.ln(xs, yMid, xe, yMid);              // horizontal central
-    // Flechas en los extremos
-    const aw = bH * 0.35;
-    dw.ln(xs, yMid, xs + aw, yMid + aw*0.4);
-    dw.ln(xs, yMid, xs + aw, yMid - aw*0.4);
-    dw.ln(xe, yMid, xe - aw, yMid + aw*0.4);
-    dw.ln(xe, yMid, xe - aw, yMid - aw*0.4);
-    // Etiqueta "ls=X.XX m"
-    dw.txC((xs+xe)/2, yMid + tc * TH * 0.75, TH * 0.88, `ls=${lap.toFixed(2)} m`, 'TXT');
+  // ─── Traslapos como DIMENSION alineada (solo valor, texto centrado) ──────
+  splicePts.forEach((splicePt) => {
+    const xs = xT + splicePt;
+    const xe = xs + lap;
+    const yDim = yBase + tc * (PIECE_SEP + 0.10);
+    block.alignedDim(
+      [xs, yBase], [xe, yBase],
+      [(xs + xe) / 2, yDim],
+      { layer: LAY.COTAS, dimStyle: DIMSTYLE_SPLICE, textOverride: lap.toFixed(2) },
+    );
   });
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// ÓVALOS DE ESTRIBOS — A=confinado, B=central
+// Óvalos de estribos — INSERTs de CC_B_Estribo_A / CC_B_Estribo_B
 // ══════════════════════════════════════════════════════════════════════════════
-function drawOvals(
-  dw: DW,
-  sups: Array<{xL:number;xR:number;w:number}>,
-  yMid: number, loM: number,
-  zones: import('../types/index.js').StirrupZone[],
+function drawStirrupOvals(
+  block: Canvas,
+  sups: Array<{xL:number; xR:number; w:number; isCantilever: boolean}>,
+  yMid: number,
+  loM: number,
+  zones: StirrupZone[],
 ): void {
-  const zA = zones[0], zB = zones[1];
+  const zA = zones[0];
+  const zB = zones[1];
 
-  for (let i = 0; i < sups.length-1; i++) {
-    const spanL = sups[i].xR, spanR = sups[i+1].xL;
+  for (let i = 0; i < sups.length - 1; i++) {
+    const spanL = sups[i].xR;
+    const spanR = sups[i + 1].xL;
     const spanW = spanR - spanL;
     if (spanW < OVAL_RX * 2.5) continue;
 
     const loEff = Math.min(loM, spanW * 0.35);
-    const cxA1  = spanL + Math.max(OVAL_RX + 0.05, loEff / 2);
-    const cxA2  = spanR - Math.max(OVAL_RX + 0.05, loEff / 2);
-    const cxB   = (spanL + spanR) / 2;
+    const cxA1 = spanL + Math.max(OVAL_RX + 0.05, loEff / 2);
+    const cxA2 = spanR - Math.max(OVAL_RX + 0.05, loEff / 2);
+    const cxB  = (spanL + spanR) / 2;
 
-    // Óvalo: DENTRO de la elipse va la especificación completa del estribo
-    // Formato: "N#D@Scm" donde N = cantidad de estribos en esa zona
-    // Ejemplo: "27 #3@11cm" o "35 #3@20cm"
-    const drawOval = (cx:number, z: typeof zA, zoneLen: number) => {
-      // Calcular cantidad de estribos en la zona
-      const nEst = Math.floor(zoneLen * 100 / z.spacing) + 1;
-      // Línea 1: cantidad de estribos
-      const line1 = `${nEst} est.`;
-      // Línea 2: calibre y espaciado
-      const line2 = `#${z.bar.number}@${z.spacing}cm`;
-
-      // Dibujar el óvalo
-      dw.ellipse(cx, yMid, OVAL_RX, OVAL_RY);
-
-      // Texto en 2 líneas dentro del óvalo, centrado
-      // La separación entre líneas es TH * 1.15
-      const halfSep = TH * 0.60;
-      dw.txC(cx, yMid + halfSep, TH * 0.88, line1, 'OVAL');
-      dw.txC(cx, yMid - halfSep, TH * 0.88, line2, 'OVAL');
-    };
-
-    // Mínima holgura visual entre óvalos adyacentes
     const OVAL_GAP = 0.05;
-    // El óvalo derecho es independiente del central: solo verifica que no
-    // solape al izquierdo. Esto evita que desaparezca en vanos cortos (~3-4 m)
-    // donde el centro del vano no tiene espacio para un tercer óvalo.
     const rightFits  = cxA2 - OVAL_RX > cxA1 + OVAL_RX + OVAL_GAP;
-    // El óvalo central requiere holgura con AMBOS extremos.
     const centerFits = rightFits
       && cxB - OVAL_RX > cxA1 + OVAL_RX + OVAL_GAP
       && cxB + OVAL_RX + OVAL_GAP < cxA2 - OVAL_RX;
 
-    drawOval(cxA1, zA, loEff);
+    insertStirrupOval(block, cxA1, yMid, zA, loEff, 'CC_B_Estribo_A');
     if (centerFits) {
       const midW = spanW - 2 * loEff;
-      drawOval(cxB, zB, midW);
+      insertStirrupOval(block, cxB, yMid, zB, midW, 'CC_B_Estribo_B');
     }
-    if (rightFits) drawOval(cxA2, zA, loEff);
+    if (rightFits) {
+      insertStirrupOval(block, cxA2, yMid, zA, loEff, 'CC_B_Estribo_A');
+    }
   }
 }
 
-// ─── Resolver etiqueta de eje para cada apoyo ─────────────────────────────────
-//
-// Para cada apoyo (columna) de la viga, busca la etiqueta real que el usuario
-// asignó en la plataforma web (panel "Ejes" del edificio).
-//
-// Lógica:
-//   · Viga en dirección X → los apoyos están en posiciones X variables,
-//     las etiquetas vienen de axisLabels.x (keyed por coordenada global X)
-//   · Viga en dirección Y → los apoyos están en posiciones Y variables,
-//     las etiquetas vienen de axisLabels.y (keyed por coordenada global Y)
-//
+function insertStirrupOval(
+  block: Canvas,
+  cx: number, cy: number,
+  zone: StirrupZone,
+  zoneLen: number,
+  blockName: string,
+): void {
+  const nEst = Math.floor(zoneLen * 100 / zone.spacing) + 1;
+  block.insert(blockName, [cx, cy], {
+    layer: LAY.ESTRIBOS,
+    attributes: {
+      QTY:  `${nEst} est.`,
+      SPEC: `#${zone.bar.number}@${zone.spacing}cm`,
+    },
+  });
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Cotas inferiores (apoyos + vanos entre caras)
+// ══════════════════════════════════════════════════════════════════════════════
+function drawBottomDimensions(
+  block: Canvas,
+  sups: Array<{xL:number; xR:number; xC:number; w:number; isCantilever: boolean; label: string}>,
+  xT: number, Lm: number,
+): void {
+  // Para cada apoyo real: cotas desde xL hasta xC y de xC hasta xR
+  // Para cantilevers (width=0): cota desde el extremo hasta el apoyo real adyacente
+  for (let i = 0; i < sups.length; i++) {
+    const s = sups[i];
+    if (s.isCantilever) continue;
+
+    // Anterior: si no hay, o es cantilever → cota desde xT (si i=0) al borde izq del apoyo
+    const prev = sups[i - 1];
+    const prevRight = prev ? prev.xR : xT;
+    if (s.xL - prevRight > 0.05) {
+      block.alignedDim(
+        [prevRight, Y_DB1], [s.xL, Y_DB1],
+        [(prevRight + s.xL) / 2, Y_DB1 - 0.08],
+        { layer: LAY.COTAS, dimStyle: DIMSTYLE },
+      );
+    }
+    // Cota del ancho del apoyo (xL a xR)
+    if (s.w > 0.01) {
+      block.alignedDim(
+        [s.xL, Y_DB1], [s.xR, Y_DB1],
+        [s.xC, Y_DB1 - 0.08],
+        { layer: LAY.COTAS, dimStyle: DIMSTYLE },
+      );
+    }
+    // Siguiente: si último, cota desde xR al extremo derecho
+    if (i === sups.length - 1 || sups[i + 1]?.isCantilever) {
+      const endX = xT + Lm;
+      if (endX - s.xR > 0.05) {
+        block.alignedDim(
+          [s.xR, Y_DB1], [endX, Y_DB1],
+          [(s.xR + endX) / 2, Y_DB1 - 0.08],
+          { layer: LAY.COTAS, dimStyle: DIMSTYLE },
+        );
+      }
+    }
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Bloque de título (dibujado dentro del bloque de viga)
+// ══════════════════════════════════════════════════════════════════════════════
+function drawTitleBlock(
+  block: Canvas, xOrig: number,
+  g: BeamDesignResult['beamGroup'],
+  idx: number,
+  beamName: string | undefined,
+): void {
+  const cX  = xOrig + TITLE_W / 2;
+  const yB  = Y_BOT;
+  const yT  = Y_TOP;
+  const yDiv = yB + BEAM_H * 0.52;
+
+  // Marco rectangular
+  block.lwpolyline([
+    { x: xOrig,                  y: yB },
+    { x: xOrig + TITLE_W - 0.06, y: yB },
+    { x: xOrig + TITLE_W - 0.06, y: yT },
+    { x: xOrig,                  y: yT },
+  ], { layer: LAY.TITULO, closed: true });
+  block.line([xOrig, yDiv], [xOrig + TITLE_W - 0.06, yDiv], { layer: LAY.TITULO });
+
+  // Zona superior: nombre + piso
+  const yCupMid = (yDiv + yT) / 2;
+  const mainLabel = beamName ?? `V-${idx}`;
+  block.text([cX, yCupMid + TH_BIG * 0.5], mainLabel, TH_BIG, {
+    layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+  });
+  block.text([cX, yCupMid - TH * 0.8], g.story, TH, {
+    layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+  });
+
+  // Zona inferior: sección y f'c
+  const yCdnMid = (yB + yDiv) / 2;
+  const lines = [
+    `(${(g.section.width * 100).toFixed(0)} x ${(g.section.depth * 100).toFixed(0)}) cm`,
+    `f'c = ${g.section.fc} MPa`,
+  ];
+  const step = TH * 1.6;
+  const yStart = yCdnMid + (lines.length - 1) * step / 2;
+  lines.forEach((ln, i) => {
+    block.text([cX, yStart - i * step], ln, TH, {
+      layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+    });
+  });
+}
+
+// ─── Resolver etiqueta de eje para cada apoyo ────────────────────────────────
 function resolveAxisLabel(
-  supIdx:     number,
-  group:      BeamDesignResult['beamGroup'],
+  supIdx: number,
+  group: BeamDesignResult['beamGroup'],
   axisLabels?: Partial<AxisLabels>,
 ): string | undefined {
   if (!axisLabels) return undefined;
-  // Cada apoyo i corresponde directamente al nodo i de la viga
-  // (joint = centro de columna = coordenada del eje que el usuario etiquetó)
   const nc = group.nodeCoords;
   if (supIdx >= nc.length) return undefined;
-
   if (group.direction === 'X') {
     const key = (Math.round(nc[supIdx].x * 100) / 100).toFixed(2);
     return axisLabels.x?.[key];
-  } else {
-    const key = (Math.round(nc[supIdx].y * 100) / 100).toFixed(2);
-    return axisLabels.y?.[key];
   }
+  const key = (Math.round(nc[supIdx].y * 100) / 100).toFixed(2);
+  return axisLabels.y?.[key];
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// BLOQUE DE TÍTULO
+// NERVIOS
 // ══════════════════════════════════════════════════════════════════════════════
-function drawTitle(
-  dw: DW, xOrig:number, yOrig:number,
-  g: BeamDesignResult['beamGroup'],
-  _config: BeamDesignResult['config'],
-  idx: number,
-  beamName?: string,
-): void {
-  const cX  = xOrig + TITLE_W / 2;
-  const yB  = yOrig + Y_BOT;
-  const yT  = yOrig + Y_TOP;
-  const yDiv= yB + BEAM_H * 0.52;
-
-  dw.rect(xOrig, yB, TITLE_W - 0.06, BEAM_H, 'MKO');
-  dw.lay('MKO').ln(xOrig, yDiv, xOrig + TITLE_W - 0.06, yDiv);
-
-  // Zona superior: nombre definitivo de la viga + piso
-  // Si el usuario asignó un nombre → ese es el nombre definitivo (sin V-N)
-  // Si no hay nombre asignado  → V-N es el nombre definitivo
-  const yCupMid  = (yDiv + yT) / 2;
-  const mainLabel = beamName ?? `V-${idx}`;
-  dw.txC(cX, yCupMid + TH_BIG * 0.8, TH_BIG, mainLabel, 'TXT');
-  dw.txC(cX, yCupMid - TH     * 0.5, TH,      g.story,  'TXT');
-
-  // Zona inferior: datos técnicos
-  const yCdnMid = (yB + yDiv) / 2;
-  const lines = [
-    `(${(g.section.width*100).toFixed(0)} x ${(g.section.depth*100).toFixed(0)}) cm`,
-    `f'c = ${g.section.fc} MPa`,
-  ];
-  const step   = TH * 1.6;
-  const yStart = yCdnMid + (lines.length - 1) * step / 2;
-  lines.forEach((ln, i) => dw.txC(cX, yStart - i * step, TH, ln, 'TXT'));
-}
-
-// ──────────────────────────────────────────────────────────────────────────────
-// Re-exportar constantes de layout para el SVG preview del frontend
-// ──────────────────────────────────────────────────────────────────────────────
-export const DXF_LAYOUT = {
-  TITLE_W, BEAM_H, Y_BOT, Y_TOP, Y_EJE, TOTAL_H,
-  BAR_OFF, BAR_SEP, OVAL_RX, OVAL_RY, TH,
-} as const;
-
-// ══════════════════════════════════════════════════════════════════════════════
-// DESPIECE DE NERVIOS (LOSA NERVADA)
-// ══════════════════════════════════════════════════════════════════════════════
-
-// Altura total del bloque de nervio (igual que vigas: incluye círculos de eje)
 const J_TOTAL_H = Y_EJE + 0.28;
 
 export function generateJoistPliegoDXF(
   results:      JoistDesignResult[],
   nameMap?:     Record<string, string>,
-  axisLabelsX?: Record<string, string>,   // "X.XX" → etiqueta eje vertical (dir Y joists)
-  axisLabelsY?: Record<string, string>,   // "Y.XX" → etiqueta eje horizontal (dir X joists)
+  axisLabelsX?: Record<string, string>,
+  axisLabelsY?: Record<string, string>,
 ): string {
   const sorted = [...results].sort((a, b) => {
     const ss = a.joistGroup.story.localeCompare(b.joistGroup.story);
@@ -646,201 +791,216 @@ export function generateJoistPliegoDXF(
     else storyGroups.push({ story: r.joistGroup.story, joists: [r] });
   }
 
-  const dw  = new DW();
+  const doc = setupDocument();
   let yBase = 0;
   let idx   = 1;
 
   for (const { story, joists } of storyGroups) {
-    const labelY = yBase + J_TOTAL_H + 0.50;
-    dw.txC(PLIEGO_W / 2, labelY, 0.30, story, 'TXT');
-    dw.lay('COTA').ln(0, labelY - 0.18, PLIEGO_W, labelY - 0.18);
-
     let rowY = yBase;
     let curX = 0;
 
     for (const joist of joists) {
       const bW = TITLE_W + joist.joistGroup.totalLength;
       if (curX > 0 && curX + bW > PLIEGO_W) {
-        curX  = 0;
+        curX = 0;
         rowY -= PLIEGO_ROW_DY;
       }
-      drawJoist(dw, joist, curX, rowY, idx++, nameMap, axisLabelsX, axisLabelsY);
+      const canvas = new Canvas(doc, curX, rowY);
+      drawJoistIntoBlock(canvas, joist, idx, nameMap?.[joist.joistGroupId], axisLabelsX, axisLabelsY);
       curX += bW + PLIEGO_GAP_H;
+      idx++;
     }
+
+    const labelY = yBase + J_TOTAL_H + 0.50;
+    doc.text([PLIEGO_W / 2, labelY], story, 0.30, {
+      layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+    });
+    doc.line([0, labelY - 0.18], [PLIEGO_W, labelY - 0.18], { layer: LAY.COTAS });
+
     yBase = rowY - PLIEGO_ROW_DY - PLIEGO_STR_DY;
   }
-
-  return dw.toDxf();
+  return doc.toDxf();
 }
 
-// ─── Título del nervio ────────────────────────────────────────────────────────
-function drawJoistTitle(
-  dw: DW, xOrig: number, yOrig: number,
-  res: JoistDesignResult, idx: number,
-  customName?: string,
-  axisLabelsX?: Record<string, string>,
-  axisLabelsY?: Record<string, string>,
-): void {
-  const g   = res.joistGroup;
-  const cX  = xOrig + TITLE_W / 2;
-  const yB  = yOrig + Y_BOT;
-  const yT  = yOrig + Y_TOP;
-  const yDiv = yB + BEAM_H * 0.52;
-
-  dw.rect(xOrig, yB, TITLE_W - 0.06, BEAM_H, 'MKO');
-  dw.lay('MKO').ln(xOrig, yDiv, xOrig + TITLE_W - 0.06, yDiv);
-
-  // Eje estructural: dir X → eje en Y (axisLabelsY); dir Y → eje en X (axisLabelsX)
-  const axisKey   = (Math.round(g.axisValue * 100) / 100).toFixed(2);
-  const axisLabel = g.direction === 'X'
-    ? axisLabelsY?.[axisKey]
-    : axisLabelsX?.[axisKey];
-  const storyLine = axisLabel
-    ? `${g.story} - ${g.direction} - Eje ${axisLabel}`
-    : `${g.story} - ${g.direction}`;
-
-  // Zona superior: nombre + piso/dirección/eje
-  const yCupMid  = (yDiv + yT) / 2;
-  const mainLabel = customName ?? `N-${idx}`;
-  dw.txC(cX, yCupMid + TH_BIG * 0.7, TH_BIG, mainLabel, 'TXT');
-  dw.txC(cX, yCupMid - TH     * 0.6, TH, storyLine, 'TXT');
-
-  // Zona inferior: sección y calibre
-  const yCdnMid = (yB + yDiv) / 2;
-  const bCm = Math.round(g.section.width  * 100);
-  const hCm = Math.round(g.section.depth  * 100);
-  dw.txC(cX, yCdnMid + TH * 1.10, TH,       `${bCm}x${hCm} cm`, 'TXT');
-  dw.txC(cX, yCdnMid,             TH,       `Barra: #${res.bar.number}`, 'TXT');
-  dw.txC(cX, yCdnMid - TH * 1.10, TH * 0.9, `f'c=${g.section.fc} MPa`, 'TXT');
-}
-
-// ─── Dibujo completo de un nervio ────────────────────────────────────────────
-function drawJoist(
-  dw: DW, res: JoistDesignResult,
-  xOrig: number, yOrig: number,
+// ─── Nervio ──────────────────────────────────────────────────────────────────
+function drawJoistIntoBlock(
+  block: Canvas,
+  res: JoistDesignResult,
   idx: number,
-  nameMap?:     Record<string, string>,
+  customName: string | undefined,
   axisLabelsX?: Record<string, string>,
   axisLabelsY?: Record<string, string>,
 ): void {
-  const g   = res.joistGroup;
-  const L   = g.totalLength;
-  const xT  = xOrig + TITLE_W;
-  const yBB = yOrig + Y_BOT;
-  const yBT = yOrig + Y_TOP;
+  const g = res.joistGroup;
+  const L = g.totalLength;
+  const xT = TITLE_W;
+  const yBB = Y_BOT;
+  const yBT = Y_TOP;
 
-  // Apoyos (el campo supports se agrega en designJoist)
-  const rawSups = ((g as { supports?: { position: number; width: number }[] }).supports) ?? [];
+  const rawSups = (g.supports ?? []);
   const sups = rawSups.map(s => ({
     xL: xT + s.position,
     xR: xT + s.position + s.width,
     xC: xT + s.position + s.width / 2,
-    w:  s.width,
+    w: s.width,
+    isCantilever: s.isCantilever ?? false,
+    label: s.label,
   }));
 
-  // ── 1. Título ────────────────────────────────────────────────────────────
-  drawJoistTitle(dw, xOrig, yOrig, res, idx, nameMap?.[res.joistGroupId], axisLabelsX, axisLabelsY);
+  // Título
+  drawJoistTitleBlock(block, 0, res, idx, customName, axisLabelsX, axisLabelsY);
 
-  // ── 2. Ejes estructurales: círculo + etiqueta sobre el nervio ────────────
-  {
-    const yEje = yOrig + Y_EJE;
-    const R    = 0.18;
-    dw.d.setActiveLayer('EJE');
-    const nc = g.nodeCoords;
-    for (let i = 0; i < sups.length; i++) {
-      const xe = sups[i].xC;
-
-      // Etiqueta: buscar en nodeCoords[i] la coordenada perpendicular al nervio
-      let lbl: string | undefined;
-      if (i < nc.length) {
-        const key = g.direction === 'X'
-          ? (Math.round(nc[i].x * 100) / 100).toFixed(2)   // dir X → apoyos en X → axisLabelsX
-          : (Math.round(nc[i].y * 100) / 100).toFixed(2);  // dir Y → apoyos en Y → axisLabelsY
-        lbl = g.direction === 'X' ? axisLabelsX?.[key] : axisLabelsY?.[key];
-      }
-      const axisLbl = lbl ?? String(i + 1);
-
-      // Línea desde cara superior del nervio hasta la base del círculo
-      dw.ln(xe, yBT + 0.03, xe, yEje - R);
-      // Línea corta debajo del nervio
-      dw.ln(xe, yBB, xe, yBB - 0.08);
-      // Círculo de eje
-      dw.cr(xe, yEje, R);
-      // Etiqueta centrada en el círculo
-      dw.txC(xe, yEje, TH, axisLbl, 'EJE');
+  // Ejes (solo apoyos reales)
+  for (let i = 0; i < sups.length; i++) {
+    if (sups[i].isCantilever) continue;
+    const xe = sups[i].xC;
+    let lbl: string | undefined;
+    if (i < g.nodeCoords.length) {
+      const key = g.direction === 'X'
+        ? (Math.round(g.nodeCoords[i].x * 100) / 100).toFixed(2)
+        : (Math.round(g.nodeCoords[i].y * 100) / 100).toFixed(2);
+      lbl = g.direction === 'X' ? axisLabelsX?.[key] : axisLabelsY?.[key];
     }
+    const axisLbl = lbl ?? String(i + 1);
+    block.line([xe, yBB - 0.30], [xe, Y_EJE - 0.18], { layer: LAY.EJES });
+    block.insert('CC_B_Eje', [xe, Y_EJE], { attributes: { LABEL: axisLbl } });
   }
 
-  // ── 3. Rectángulo nervio ─────────────────────────────────────────────────
-  dw.d.setActiveLayer('VIG');
-  dw.ln(xT,   yBB, xT+L, yBB);
-  dw.ln(xT,   yBT, xT+L, yBT);
-  dw.ln(xT,   yBB, xT,   yBT);
-  dw.ln(xT+L, yBB, xT+L, yBT);
+  // Contorno
+  block.lwpolyline([
+    { x: xT,     y: yBB },
+    { x: xT + L, y: yBB },
+    { x: xT + L, y: yBT },
+    { x: xT,     y: yBT },
+  ], { layer: LAY.VIGAS, closed: true });
 
-  // ── 4. Apoyos (trama diagonal) ───────────────────────────────────────────
+  // Apoyos (HATCH) — solo apoyos reales
   for (const s of sups) {
-    dw.colFill(s.xL, yBB, s.w, BEAM_H);
+    if (s.isCantilever) continue;
+    block.hatch(
+      [[s.xL, yBB], [s.xR, yBB], [s.xR, yBT], [s.xL, yBT]],
+      { layer: LAY.COL, patternName: 'ANSI31', patternScale: 0.05, patternAngle: 45 },
+    );
+    block.lwpolyline([
+      { x: s.xL, y: yBB },
+      { x: s.xR, y: yBB },
+      { x: s.xR, y: yBT },
+      { x: s.xL, y: yBT },
+    ], { layer: LAY.COL, closed: true });
   }
 
-  // ── 5. Barras inferiores (corrida) ───────────────────────────────────────
-  drawBarRuns(dw, res.bottomBars as unknown as BarRun[], xT, L, yBB, 'bot');
+  // Barras inferiores (corrida) y superiores (bastones)
+  const axisCentersJ = sups.filter(s => !s.isCantilever).map(s => s.xC);
+  drawBarRuns(block, res.bottomBars as unknown as BarRun[], xT, L, yBB, 'bot', axisCentersJ);
 
-  // ── 6. Barras superiores con posicionamiento por zona ───────────────────
-  // Regla: si una barra coexiste con un ancla en el mismo tramo → fila 0.44m
-  //        si está sola en su tramo (sin ancla) → fila 0.14m (BAR_OFF)
   if (res.topBars.length > 0) {
     const topAll  = res.topBars as unknown as BarRun[];
     const anchors = topAll.filter(b => b.isBase);
     const bastones = topAll.filter(b => !b.isBase);
 
-    // Anclas siempre en la fila interior (BAR_OFF = 0.14m desde cara superior)
-    if (anchors.length > 0) {
-      drawBarRuns(dw, anchors, xT, L, yBT, 'top');
-    }
+    if (anchors.length > 0) drawBarRuns(block, anchors, xT, L, yBT, 'top', axisCentersJ);
 
-    // Bastones: detectar solapamiento con anclas para elegir fila
+    const rowAssignments: BarRun[][] = [[], []];
     for (const bast of bastones) {
       const overlapsAnchor = anchors.some(a => bast.from < a.to && bast.to > a.from);
-      // overlapsAnchor → isBase:false (fila 0.44m) | sólo bastón → isBase:true (fila 0.14m)
-      drawBarRuns(dw, [{ ...bast, isBase: !overlapsAnchor }], xT, L, yBT, 'top');
+      if (overlapsAnchor) {
+        rowAssignments[0].push({ ...bast, isBase: false });
+      } else {
+        const conflict = rowAssignments[1].some(b => bast.from < b.to && bast.to > b.from);
+        if (conflict) rowAssignments[0].push({ ...bast, isBase: false });
+        else          rowAssignments[1].push({ ...bast, isBase: true });
+      }
     }
+    for (const bast of rowAssignments[0]) drawBarRuns(block, [bast], xT, L, yBT, 'top', axisCentersJ);
+    for (const bast of rowAssignments[1]) drawBarRuns(block, [bast], xT, L, yBT, 'top', axisCentersJ);
   }
 
-  // ── 7. Zonas de ganchos de cortante ─────────────────────────────────────
+  // Zonas de ganchos de cortante
   if (res.hookZones.length > 0) {
-    const yHook = yOrig + Y_DB1 - 0.05;
+    const yHook = Y_DB1 - 0.05;
     for (const hz of res.hookZones) {
-      const x1   = xT + hz.from;
-      const x2   = xT + hz.to;
+      const x1 = xT + hz.from;
+      const x2 = xT + hz.to;
       const xMid = (x1 + x2) / 2;
-      dw.d.setActiveLayer('COTA');
-      dw.ln(x1, yHook,        x2, yHook);
-      dw.ln(x1, yHook,        x1, yHook + 0.07);
-      dw.ln(x2, yHook,        x2, yHook + 0.07);
-      dw.txC(xMid, yHook - 0.14, TH * 0.85, clean(hz.label), 'COTA');
+      block.lwpolyline([
+        { x: x1, y: yHook + 0.07 },
+        { x: x1, y: yHook },
+        { x: x2, y: yHook },
+        { x: x2, y: yHook + 0.07 },
+      ], { layer: LAY.COTAS });
+      block.text([xMid, yHook - 0.14], hz.label, TH * 0.85, {
+        layer: LAY.COTAS, style: TEXTSTYLE, hAlign: 'center',
+      });
     }
   }
 
-  // ── 8. Cotas superiores (vanos libres entre apoyos) ──────────────────────
-  const yCT = yOrig + Y_DT;
+  // Cotas superiores (DIMENSIONs reales)
   for (let i = 0; i < sups.length - 1; i++) {
-    dw.cota(sups[i].xR, yCT, sups[i+1].xL,
-      `${(sups[i+1].xL - sups[i].xR).toFixed(2)}`);
+    const span = sups[i + 1].xL - sups[i].xR;
+    if (span < 0.15) continue;
+    block.alignedDim(
+      [sups[i].xR, Y_DT], [sups[i + 1].xL, Y_DT],
+      [(sups[i].xR + sups[i + 1].xL) / 2, Y_DT + 0.15],
+      { layer: LAY.COTAS, dimStyle: DIMSTYLE },
+    );
   }
 
-  // ── 9. Cotas inferiores ──────────────────────────────────────────────────
-  const yC1 = yOrig + Y_DB1;
-  const yC2 = yOrig + Y_DB2;
-  const S   = sups;
-  if (S.length >= 2) {
-    dw.cota(xT,        yC1, S[0].xC,          `${(S[0].w/2).toFixed(2)}`);
-    for (let i = 0; i < S.length - 1; i++) {
-      if (i > 0) dw.cota(S[i].xL, yC1, S[i].xC, `${(S[i].w/2).toFixed(2)}`);
-      dw.cota(S[i].xR, yC1, S[i+1].xL, `${(S[i+1].xL - S[i].xR).toFixed(2)}`);
-      dw.cota(S[i+1].xL, yC1, S[i+1].xC, `${(S[i+1].w/2).toFixed(2)}`);
-    }
-    dw.cota(S[S.length-1].xC, yC1, xT+L, `${(S[S.length-1].w/2).toFixed(2)}`);
-  }
-  dw.cota(xT, yC2, xT+L, `${L.toFixed(2)} m`);
+  // Cotas inferiores + total
+  drawBottomDimensions(block, sups, xT, L);
+  block.alignedDim(
+    [xT, Y_DB2], [xT + L, Y_DB2],
+    [xT + L / 2, Y_DB2 - 0.15],
+    { layer: LAY.COTAS, dimStyle: DIMSTYLE, textOverride: `${L.toFixed(2)} m` },
+  );
 }
+
+function drawJoistTitleBlock(
+  block: Canvas, xOrig: number,
+  res: JoistDesignResult, idx: number,
+  customName: string | undefined,
+  axisLabelsX?: Record<string, string>,
+  axisLabelsY?: Record<string, string>,
+): void {
+  const g = res.joistGroup;
+  const cX  = xOrig + TITLE_W / 2;
+  const yB  = Y_BOT;
+  const yT  = Y_TOP;
+  const yDiv = yB + BEAM_H * 0.52;
+
+  block.lwpolyline([
+    { x: xOrig,                  y: yB },
+    { x: xOrig + TITLE_W - 0.06, y: yB },
+    { x: xOrig + TITLE_W - 0.06, y: yT },
+    { x: xOrig,                  y: yT },
+  ], { layer: LAY.TITULO, closed: true });
+  block.line([xOrig, yDiv], [xOrig + TITLE_W - 0.06, yDiv], { layer: LAY.TITULO });
+
+  const axisKey = (Math.round(g.axisValue * 100) / 100).toFixed(2);
+  const axisLabel = g.direction === 'X' ? axisLabelsY?.[axisKey] : axisLabelsX?.[axisKey];
+  const storyLine = axisLabel ? `${g.story} - ${g.direction} - Eje ${axisLabel}` : `${g.story} - ${g.direction}`;
+
+  const yCupMid = (yDiv + yT) / 2;
+  const mainLabel = customName ?? `N-${idx}`;
+  block.text([cX, yCupMid + TH_BIG * 0.5], mainLabel, TH_BIG, {
+    layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+  });
+  block.text([cX, yCupMid - TH * 0.8], storyLine, TH, {
+    layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center',
+  });
+
+  const yCdnMid = (yB + yDiv) / 2;
+  const bCm = Math.round(g.section.width * 100);
+  const hCm = Math.round(g.section.depth * 100);
+  block.text([cX, yCdnMid + TH * 1.10], `${bCm}x${hCm} cm`, TH,
+    { layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center' });
+  block.text([cX, yCdnMid], `Barra: #${res.bar.number}`, TH,
+    { layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center' });
+  block.text([cX, yCdnMid - TH * 1.10], `f'c=${g.section.fc} MPa`, TH * 0.9,
+    { layer: LAY.TEXTO, style: TEXTSTYLE, hAlign: 'center' });
+}
+
+// ─── Re-exportar constantes de layout para el SVG preview del frontend ───────
+export const DXF_LAYOUT = {
+  TITLE_W, BEAM_H, Y_BOT, Y_TOP, Y_EJE, TOTAL_H,
+  BAR_OFF_TOP, BAR_OFF_BOT, BAR_SEP, OVAL_RX, OVAL_RY, TH,
+} as const;

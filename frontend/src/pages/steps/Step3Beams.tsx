@@ -232,6 +232,7 @@ export function Step3Beams() {
               frames={parsedModel.frameElements.filter(f => f.story === planStory)}
               story={planStory}
               customGroups={customBeamGroups.filter(g => g.story === planStory)}
+              sections={parsedModel.model.sections}
               onAddGroup={addCustomGroup}
               onRemoveGroup={removeCustomGroup}
               onUpdateGroup={updateCustomGroup}

@@ -60,9 +60,10 @@ export interface BeamForceRecord {
 export type BeamDirection = 'X' | 'Y' | 'diagonal';
 
 export interface SupportInfo {
-  position: number; // metros desde inicio de la viga (borde izquierdo del apoyo)
-  width: number;    // metros (ancho del apoyo = columna o muro)
-  label: string;    // 'izquierdo', 'derecho', 'interior N'
+  position: number;        // metros desde inicio de la viga (borde izquierdo del apoyo)
+  width: number;           // metros (ancho del apoyo = columna o muro). 0 si es punta de voladizo
+  label: string;           // 'izquierdo', 'derecho', 'interior N'
+  isCantilever?: boolean;  // true = extremo libre (no hay columna aquí)
 }
 
 export interface BeamGroup {
@@ -71,12 +72,14 @@ export interface BeamGroup {
   direction: BeamDirection;
   axisValue: number;
   elements: BeamElement[];
-  totalLength: number;     // metros (incluye zonas de apoyo)
+  totalLength: number;          // metros (incluye voladizos y zonas de apoyo)
   section: BeamSection;
   offsets: number[];
   nodeCoords: { x: number; y: number }[];
-  supports: SupportInfo[]; // apoyos izquierdo, interiores y derecho
-  clearLength: number;     // metros — longitud libre (entre caras de apoyos extremos)
+  supports: SupportInfo[];      // incluye voladizos como supports con width=0 isCantilever=true
+  clearLength: number;          // metros — vano libre entre caras de los dos primeros/últimos apoyos reales
+  cantileverLeft: number;       // metros — longitud del voladizo izquierdo (0 si no hay)
+  cantileverRight: number;      // metros — longitud del voladizo derecho (0 si no hay)
 }
 
 // ─── Envolvente de diseño ────────────────────────────────────────────────────

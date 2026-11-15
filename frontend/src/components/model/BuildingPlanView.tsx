@@ -6,8 +6,10 @@
  *  · Agregar ejes personalizados (coordenada X o Y)
  *  · Eliminar ejes (auto-detectados → ocultar localmente; manuales → borrar)
  */
-import { useState } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import type { BeamGroupSummary } from '../../types/index.js';
+
+interface ViewBox { x: number; y: number; w: number; h: number }
 
 interface Props {
   beamGroups:    BeamGroupSummary[];
@@ -46,6 +48,12 @@ export function BuildingPlanView({
   const [addingAxis,   setAddingAxis]  = useState<'X' | 'Y' | null>(null);
   const [addInput,     setAddInput]    = useState('');
 
+  // ── Zoom / Pan ────────────────────────────────────────────────────────────
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [customVb, setCustomVb] = useState<ViewBox | null>(null);  // null = auto-fit
+  const isPanning = useRef(false);
+  const panStart  = useRef({ x: 0, y: 0, vbx: 0, vby: 0 });
+
   if (!beamGroups.length) return null;
 
   // ── Coordenadas desde vigas ───────────────────────────────────────────────
@@ -73,11 +81,22 @@ export function BuildingPlanView({
   const coordsY = [...allY, ...extraY];
   const minX = Math.min(...coordsX), maxX = Math.max(...coordsX);
   const minY = Math.min(...coordsY), maxY = Math.max(...coordsY);
-  const M = 1.5, W = 600, H = 400;
-  const scale = Math.min(W / (maxX - minX + 2*M || 1), H / (maxY - minY + 2*M || 1));
+
+  // ── Escala proporcional: viewBox con aspect ratio real del edificio ──────
+  // Auto-fit por defecto; si el usuario hizo zoom/pan se usa customVb.
+  const M = 1.5;                          // margen en metros
+  const realW = (maxX - minX) + 2 * M;
+  const realH = (maxY - minY) + 2 * M;
+  const BASE_W = 1000;
+  const fitScale = BASE_W / Math.max(realW, 0.1);
+  const W = BASE_W;
+  const H = realH * fitScale;
+
+  const vb: ViewBox = customVb ?? { x: 0, y: 0, w: W, h: H };
+  // Convertir metros (mundo real) → unidades del viewBox (preservando la escala uniforme)
   const toSvg = (x: number, y: number) => ({
-    sx: (x - minX + M) * scale,
-    sy: H - (y - minY + M) * scale,
+    sx: (x - minX + M) * fitScale,
+    sy: H - (y - minY + M) * fitScale,
   });
 
   // ── Eje activo en SVG (editando > hover > nada) ───────────────────────────
@@ -113,12 +132,76 @@ export function BuildingPlanView({
     setAddingAxis(null); setAddInput('');
   }
 
+  // ── Zoom con rueda (listener nativo passive:false para bloquear scroll) ──
+  const vbRef = useRef(vb);
+  useEffect(() => { vbRef.current = vb; }, [vb]);
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const cur = vbRef.current;
+      const factor = e.deltaY > 0 ? 1.15 : 0.87;
+      const rect = svg.getBoundingClientRect();
+      const mx = (e.clientX - rect.left) / rect.width  * cur.w + cur.x;
+      const my = (e.clientY - rect.top)  / rect.height * cur.h + cur.y;
+      setCustomVb({
+        x: mx - (mx - cur.x) * factor,
+        y: my - (my - cur.y) * factor,
+        w: cur.w * factor,
+        h: cur.h * factor,
+      });
+    };
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => svg.removeEventListener('wheel', onWheel);
+  }, []);
+
+  function handleMouseDown(e: React.MouseEvent) {
+    if (e.button === 1 || (e.button === 0 && e.altKey)) {
+      isPanning.current = true;
+      panStart.current = { x: e.clientX, y: e.clientY, vbx: vb.x, vby: vb.y };
+      e.preventDefault();
+    }
+  }
+  function handleMouseMove(e: React.MouseEvent) {
+    if (!isPanning.current || !svgRef.current) return;
+    const rect = svgRef.current.getBoundingClientRect();
+    const dx = (e.clientX - panStart.current.x) / rect.width  * vb.w;
+    const dy = (e.clientY - panStart.current.y) / rect.height * vb.h;
+    setCustomVb({ ...vb, x: panStart.current.vbx - dx, y: panStart.current.vby - dy });
+  }
+  function handleMouseUp() { isPanning.current = false; }
+
   return (
     <div className="space-y-3">
 
+      {/* ── Barra de ayuda zoom/pan ─────────────────────────────────────── */}
+      <div className="flex items-center gap-2 text-xs text-brand-mid">
+        <span>🖱 Rueda = zoom · Alt+Arrastre = pan</span>
+        {customVb && (
+          <button className="ml-auto btn-ghost text-xs px-2 py-1"
+            onClick={() => setCustomVb(null)}>
+            ⌖ Ajustar vista
+          </button>
+        )}
+      </div>
+
       {/* ── SVG ─────────────────────────────────────────────────────────── */}
-      <div className="relative bg-white border border-brand-border rounded-xl overflow-hidden">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ maxHeight: '420px' }}>
+      <div className="relative bg-gradient-to-br from-slate-50 to-white border border-brand-border rounded-xl overflow-hidden shadow-sm"
+           style={{ cursor: isPanning.current ? 'grabbing' : 'default' }}>
+        <svg
+          ref={svgRef}
+          viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
+          className="w-full h-auto block"
+          style={{ maxHeight: '75vh', touchAction: 'none' }}
+          preserveAspectRatio="xMidYMid meet"
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={handleMouseUp}
+        >
 
           {/* Ejes X — líneas verticales */}
           {visX.map(xVal => {
@@ -130,19 +213,19 @@ export function BuildingPlanView({
               <g key={`ax-${k}`}>
                 <line x1={sx} y1={0} x2={sx} y2={H}
                   stroke={active ? '#3B82F6' : '#E2E8F0'}
-                  strokeWidth={active ? 2.5 : 1}
-                  strokeDasharray={active ? undefined : '4 3'} />
-                {active && <rect x={sx-20} y={0} width={40} height={20} fill="#DBEAFE" opacity={0.9} />}
-                <text x={sx} y={13} textAnchor="middle" fontFamily="serif"
-                  fontSize={active ? 12 : 10}
+                  strokeWidth={active ? 2 : 0.7}
+                  strokeDasharray={active ? undefined : '6 5'} />
+                {active && <rect x={sx-30} y={0} width={60} height={28} fill="#DBEAFE" opacity={0.9} />}
+                <text x={sx} y={20} textAnchor="middle" fontFamily="serif"
+                  fontSize={active ? 18 : 14}
                   fill={active ? '#1D4ED8' : '#64748B'}
                   fontWeight={active ? 'bold' : 'normal'}
                   style={{ pointerEvents: 'none' }}>
                   {lbl}
                 </text>
-                {active && <rect x={sx-20} y={H-20} width={40} height={20} fill="#DBEAFE" opacity={0.9} />}
-                <text x={sx} y={H-5} textAnchor="middle" fontFamily="serif"
-                  fontSize={active ? 12 : 10}
+                {active && <rect x={sx-30} y={H-28} width={60} height={28} fill="#DBEAFE" opacity={0.9} />}
+                <text x={sx} y={H-8} textAnchor="middle" fontFamily="serif"
+                  fontSize={active ? 18 : 14}
                   fill={active ? '#1D4ED8' : '#64748B'}
                   fontWeight={active ? 'bold' : 'normal'}
                   style={{ pointerEvents: 'none' }}>
@@ -162,11 +245,11 @@ export function BuildingPlanView({
               <g key={`ay-${k}`}>
                 <line x1={0} y1={sy} x2={W} y2={sy}
                   stroke={active ? '#3B82F6' : '#E2E8F0'}
-                  strokeWidth={active ? 2.5 : 1}
-                  strokeDasharray={active ? undefined : '4 3'} />
-                {active && <rect x={0} y={sy-10} width={36} height={18} fill="#DBEAFE" opacity={0.9} />}
-                <text x={5} y={sy + 4} fontFamily="serif"
-                  fontSize={active ? 12 : 10}
+                  strokeWidth={active ? 2 : 0.7}
+                  strokeDasharray={active ? undefined : '6 5'} />
+                {active && <rect x={0} y={sy-14} width={54} height={28} fill="#DBEAFE" opacity={0.9} />}
+                <text x={8} y={sy + 6} fontFamily="serif"
+                  fontSize={active ? 18 : 14}
                   fill={active ? '#1D4ED8' : '#64748B'}
                   fontWeight={active ? 'bold' : 'normal'}
                   style={{ pointerEvents: 'none' }}>
@@ -193,10 +276,10 @@ export function BuildingPlanView({
                 onMouseLeave={() => setHovered(null)}>
                 <line x1={x1} y1={y1} x2={x2} y2={y2}
                   stroke={isSel ? col : '#94A3B8'}
-                  strokeWidth={isSel ? 4 : isHov ? 3 : 2}
+                  strokeWidth={isSel ? 6 : isHov ? 5 : 3}
                   opacity={isSel ? 1 : 0.55} strokeLinecap="round" />
                 {(isHov || isSel) && (
-                  <text x={mx} y={my-6} textAnchor="middle" fontSize={9}
+                  <text x={mx} y={my-10} textAnchor="middle" fontSize={14}
                     fill={col} fontFamily="Times New Roman, serif" fontWeight="bold"
                     style={{ pointerEvents: 'none' }}>
                     {name}
@@ -213,8 +296,8 @@ export function BuildingPlanView({
               (R2(g.startCoord.x)===R2(xVal) && R2(g.startCoord.y)===R2(yVal)) ||
               (R2(g.endCoord.x)===R2(xVal)   && R2(g.endCoord.y)===R2(yVal)));
             return has
-              ? <circle key={`n-${xVal}-${yVal}`} cx={sx} cy={sy} r={4}
-                  fill="white" stroke="#475569" strokeWidth={1.5} />
+              ? <circle key={`n-${xVal}-${yVal}`} cx={sx} cy={sy} r={6}
+                  fill="white" stroke="#475569" strokeWidth={2} />
               : null;
           }))}
         </svg>
