@@ -4,14 +4,18 @@ import type {
   AppStep, ParsedModelResponse, ProjectConfig,
   BeamDesignApiResult, DuctilityLevel, CustomBeamGroup
 } from '../types/index.js';
+import { useJoistStore, type JoistSnapshot } from './useJoistStore.js';
 
-const PROJECT_FILE_VERSION = '1.0';
+const PROJECT_FILE_VERSION = '1.1';
+
+export type AppMode = 'vigas' | 'nervios';
 
 export interface StructBimFile {
   version:  string;
   name:     string;
   savedAt:  string;
   state: {
+    appMode?:         AppMode;                          // añadido en v1.1
     currentStep:      AppStep;
     parsedModel:      ParsedModelResponse | null;
     customBeamGroups: CustomBeamGroup[];
@@ -21,12 +25,13 @@ export interface StructBimFile {
     axisLabelsY:      Record<string, string>;
     config:           ProjectConfig;
     designResults:    BeamDesignApiResult[];
+    joist?:           JoistSnapshot;                    // añadido en v1.1
   };
 }
 
 interface ProjectState {
-  appMode: 'vigas' | 'nervios';
-  setAppMode: (m: 'vigas' | 'nervios') => void;
+  appMode: AppMode;
+  setAppMode: (m: AppMode) => void;
 
   currentStep: AppStep;
   setStep: (step: AppStep) => void;
@@ -189,6 +194,7 @@ export const useProjectStore = create<ProjectState>()(
           name:    projectName,
           savedAt: new Date().toISOString(),
           state: {
+            appMode:          s.appMode,
             currentStep:      s.currentStep,
             parsedModel:      s.parsedModel,
             customBeamGroups: s.customBeamGroups,
@@ -198,6 +204,7 @@ export const useProjectStore = create<ProjectState>()(
             axisLabelsY:      s.axisLabelsY,
             config:           s.config,
             designResults:    s.designResults,
+            joist:            useJoistStore.getState().getSnapshot(),
           },
         };
 
@@ -214,6 +221,7 @@ export const useProjectStore = create<ProjectState>()(
       importProject: (file) => {
         const { state: st } = file;
         set({
+          appMode:          st.appMode          ?? 'vigas',
           currentStep:      st.currentStep      ?? 'import',
           parsedModel:      st.parsedModel      ?? null,
           customBeamGroups: st.customBeamGroups ?? [],
@@ -224,6 +232,7 @@ export const useProjectStore = create<ProjectState>()(
           config:           { ...DEFAULT_CONFIG, ...(st.config ?? {}) },
           designResults:    st.designResults    ?? [],
         });
+        useJoistStore.getState().applySnapshot(st.joist ?? {});
       },
     }),
     {

@@ -220,25 +220,37 @@ const H_ALIGN = { left: 0, center: 1, right: 2 } as const;
 const V_ALIGN = { base: 0, bottom: 1, middle: 2, top: 3 } as const;
 
 function emitText(e: TextEnt, ctx: EmitContext): string[] {
+  // IMPORTANTE: el orden y la presencia de códigos debe replicar lo que AutoCAD
+  // emite, no basta con el mínimo "válido" del spec. ODA File Converter ignora
+  // el código 72 (hAlign) si faltan 71/41/51/210 → el DWG queda con texto
+  // left-aligned aunque el DXF diga center. Por eso emitimos TODOS los opcionales
+  // con sus defaults, igual que AutoCAD.
   const s = ctx.scale;
+  const hAlign = e.hAlign ?? 'left';
+  const vAlign = e.vAlign ?? 'base';
+  const hCode  = H_ALIGN[hAlign];
+  const vCode  = V_ALIGN[vAlign];
   const lines = commonHeader('TEXT', e, ctx, 'AcDbText');
   lines.push(gn(10, e.pos[0] * s));
   lines.push(gn(20, e.pos[1] * s));
   lines.push(gn(30, 0));
   lines.push(gn(40, e.height * s));
   lines.push(g(1, clean(e.text)));
-  if (e.rotation !== undefined) lines.push(gn(50, e.rotation));
-  if (e.style) lines.push(g(7, e.style));
-  else lines.push(g(7, ctx.textStyleDefault));
-  if (e.hAlign) lines.push(g(72, H_ALIGN[e.hAlign]));
-  // Si hay alineación no-left, se requiere punto de alineación igual al punto base
-  if (e.hAlign && e.hAlign !== 'left') {
-    lines.push(gn(11, e.pos[0] * s));
-    lines.push(gn(21, e.pos[1] * s));
-    lines.push(gn(31, 0));
-  }
-  lines.push(g(100, 'AcDbText'));  // segunda subclass para alineación vertical
-  if (e.vAlign) lines.push(g(73, V_ALIGN[e.vAlign]));
+  lines.push(gn(50, e.rotation ?? 0));                        // rotación
+  lines.push(gn(41, 1));                                      // X scale factor
+  lines.push(gn(51, 0));                                      // oblique angle
+  lines.push(g(7, e.style ?? ctx.textStyleDefault));
+  lines.push(g(71, 0));                                       // generation flags
+  lines.push(g(72, hCode));                                   // horizontal justif
+  // Second alignment point: siempre presente. Si 72=0 y 73=0 AutoCAD lo ignora,
+  // pero si uno de los dos es ≠0 DEBE estar o el texto queda left-aligned.
+  const alignPt: Pt = (hCode !== 0 || vCode !== 0) ? e.pos : e.pos;
+  lines.push(gn(11, alignPt[0] * s));
+  lines.push(gn(21, alignPt[1] * s));
+  lines.push(gn(31, 0));
+  lines.push(gn(210, 0), gn(220, 0), gn(230, 1));             // extrusion default
+  lines.push(g(100, 'AcDbText'));                             // 2do subclass
+  lines.push(g(73, vCode));                                   // vertical justif
   return lines;
 }
 
@@ -267,25 +279,33 @@ function emitMtext(e: MtextEnt, ctx: EmitContext): string[] {
 }
 
 function emitAttDef(e: AttDefEnt, ctx: EmitContext): string[] {
+  // Mismo criterio que emitText: emitir TODOS los opcionales con defaults para
+  // que ODA/AutoCAD respeten la alineación horizontal.
   const s = ctx.scale;
+  const hCode = H_ALIGN[e.hAlign ?? 'left'];
+  const vCode = V_ALIGN[e.vAlign ?? 'base'];
   const lines = commonHeader('ATTDEF', e, ctx, 'AcDbText');
   lines.push(gn(10, e.pos[0] * s));
   lines.push(gn(20, e.pos[1] * s));
   lines.push(gn(30, 0));
   lines.push(gn(40, e.height * s));
   lines.push(g(1, clean(e.defaultValue)));
+  lines.push(gn(50, 0));                                      // rotación
+  lines.push(gn(41, 1));                                      // X scale
+  lines.push(gn(51, 0));                                      // oblique
   lines.push(g(7, e.style ?? ctx.textStyleDefault));
-  if (e.hAlign) lines.push(g(72, H_ALIGN[e.hAlign]));
-  if (e.hAlign && e.hAlign !== 'left') {
-    lines.push(gn(11, e.pos[0] * s));
-    lines.push(gn(21, e.pos[1] * s));
-    lines.push(gn(31, 0));
-  }
+  lines.push(g(71, 0));                                       // generation flags
+  lines.push(g(72, hCode));                                   // horizontal justif
+  lines.push(gn(11, e.pos[0] * s));
+  lines.push(gn(21, e.pos[1] * s));
+  lines.push(gn(31, 0));
+  lines.push(gn(210, 0), gn(220, 0), gn(230, 1));             // extrusion default
   lines.push(g(100, 'AcDbAttributeDefinition'));
   lines.push(g(3, e.prompt ?? e.tag));
   lines.push(g(2, e.tag));
-  lines.push(g(70, 0));           // flags
-  if (e.vAlign) lines.push(g(74, V_ALIGN[e.vAlign]));
+  lines.push(g(70, 0));                                       // attribute flags
+  lines.push(g(73, 0));                                       // field length
+  lines.push(g(74, vCode));                                   // vertical justif
   return lines;
 }
 
@@ -313,6 +333,8 @@ function emitInsert(e: InsertEnt, ctx: EmitContext): string[] {
         e.pos[0] + attDef.pos[0] * (e.scaleX ?? 1),
         e.pos[1] + attDef.pos[1] * (e.scaleY ?? 1),
       ];
+      const hCode = H_ALIGN[attDef.hAlign ?? 'left'];
+      const vCode = V_ALIGN[attDef.vAlign ?? 'base'];
       lines.push(g(0, 'ATTRIB'));
       lines.push(g(5, ctx.nextHandle()));
       lines.push(g(330, insertHandle));            // ATTRIB owned by INSERT
@@ -324,17 +346,21 @@ function emitInsert(e: InsertEnt, ctx: EmitContext): string[] {
       lines.push(gn(30, 0));
       lines.push(gn(40, attDef.height * s));
       lines.push(g(1, clean(value)));
+      lines.push(gn(50, 0));                                  // rotación
+      lines.push(gn(41, 1));                                  // X scale
+      lines.push(gn(51, 0));                                  // oblique
       lines.push(g(7, attDef.style ?? ctx.textStyleDefault));
-      if (attDef.hAlign) lines.push(g(72, H_ALIGN[attDef.hAlign]));
-      if (attDef.hAlign && attDef.hAlign !== 'left') {
-        lines.push(gn(11, absolutePos[0] * s));
-        lines.push(gn(21, absolutePos[1] * s));
-        lines.push(gn(31, 0));
-      }
+      lines.push(g(71, 0));                                   // generation flags
+      lines.push(g(72, hCode));
+      lines.push(gn(11, absolutePos[0] * s));
+      lines.push(gn(21, absolutePos[1] * s));
+      lines.push(gn(31, 0));
+      lines.push(gn(210, 0), gn(220, 0), gn(230, 1));         // extrusion default
       lines.push(g(100, 'AcDbAttribute'));
       lines.push(g(2, attDef.tag));
-      lines.push(g(70, 0));
-      if (attDef.vAlign) lines.push(g(74, V_ALIGN[attDef.vAlign]));
+      lines.push(g(70, 0));                                   // attribute flags
+      lines.push(g(73, 0));                                   // field length
+      lines.push(g(74, vCode));                               // vertical justif
     }
     lines.push(g(0, 'SEQEND'));
     lines.push(g(5, ctx.nextHandle()));
