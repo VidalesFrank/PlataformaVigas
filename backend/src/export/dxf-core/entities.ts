@@ -58,6 +58,7 @@ export interface MtextEnt extends EntityOptions {
   style?: string;
   width?: number;                          // ancho de caja
   attachmentPoint?: number;                // 1-9 (5 = middle center)
+  rotation?: number;                       // grados; se emite como vector X-axis (código 11)
 }
 
 export interface InsertEnt extends EntityOptions {
@@ -149,7 +150,7 @@ export function emitEntity(e: Entity, ctx: EmitContext): string[] {
     case 'LINE':               return emitLine(e, ctx);
     case 'CIRCLE':             return emitCircle(e, ctx);
     case 'LWPOLYLINE':         return emitLwPolyline(e, ctx);
-    case 'TEXT':               return emitText(e, ctx);
+    case 'TEXT':               return emitTextOrMtext(e, ctx);
     case 'MTEXT':              return emitMtext(e, ctx);
     case 'INSERT':             return emitInsert(e, ctx);
     case 'ATTDEF':             return emitAttDef(e, ctx);
@@ -157,6 +158,48 @@ export function emitEntity(e: Entity, ctx: EmitContext): string[] {
     case 'HATCH':              return emitHatch(e, ctx);
     case 'DIMENSION_ALIGNED':  return emitDimAligned(e, ctx);
   }
+}
+
+// TEXT con 72/73 ≠ 0 se renderiza como left-base en el primer load de un DWG
+// generado por ODA (hasta doble-click al texto). Es un bug conocido en la
+// interacción ODA File Converter + AutoCAD con TEXT alineado.
+// MTEXT no sufre el bug: usa attachmentPoint (código 71, valores 1-9) que es
+// unívoco y se respeta desde el primer render. Cuando hay alineación no-default
+// convertimos a MTEXT; si no, dejamos TEXT (más liviano).
+function emitTextOrMtext(e: TextEnt, ctx: EmitContext): string[] {
+  const hAlign = e.hAlign ?? 'left';
+  const vAlign = e.vAlign ?? 'base';
+  if (hAlign === 'left' && vAlign === 'base') {
+    return emitText(e, ctx);
+  }
+  const m: MtextEnt = {
+    kind: 'MTEXT',
+    pos: e.pos,
+    text: e.text,
+    height: e.height,
+    style: e.style,
+    rotation: e.rotation,
+    attachmentPoint: textAlignToAttachment(hAlign, vAlign),
+    layer: e.layer,
+    color: e.color,
+    linetype: e.linetype,
+    lineweight: e.lineweight,
+  };
+  return emitMtext(m, ctx);
+}
+
+function textAlignToAttachment(
+  h: 'left' | 'center' | 'right',
+  v: 'base' | 'bottom' | 'middle' | 'top',
+): number {
+  // MTEXT attachmentPoint:
+  //   1 TL  2 TC  3 TR
+  //   4 ML  5 MC  6 MR
+  //   7 BL  8 BC  9 BR
+  // 'base' se mapea a 'bottom' (diferencia de descender invisible en ingeniería).
+  const row = v === 'top' ? 0 : v === 'middle' ? 1 : 2;
+  const col = h === 'left' ? 0 : h === 'center' ? 1 : 2;
+  return row * 3 + col + 1;
 }
 
 function commonHeader(kind: string, ent: EntityOptions, ctx: EmitContext, subclass: string): string[] {
@@ -275,6 +318,13 @@ function emitMtext(e: MtextEnt, ctx: EmitContext): string[] {
     lines.push(g(1, cleaned.substring(Math.floor(cleaned.length / 250) * 250)));
   }
   lines.push(g(7, e.style ?? ctx.textStyleDefault));
+  // Rotación vía vector X-axis: evita la ambigüedad grados/radianes del code 50.
+  if (e.rotation !== undefined && e.rotation !== 0) {
+    const rad = e.rotation * Math.PI / 180;
+    lines.push(gn(11, Math.cos(rad)));
+    lines.push(gn(21, Math.sin(rad)));
+    lines.push(gn(31, 0));
+  }
   return lines;
 }
 
@@ -311,8 +361,24 @@ function emitAttDef(e: AttDefEnt, ctx: EmitContext): string[] {
 
 function emitInsert(e: InsertEnt, ctx: EmitContext): string[] {
   const s = ctx.scale;
-  const attDefs = ctx.blockAttDefs.get(e.blockName) ?? [];
-  const hasAttribs = e.attributes && attDefs.length > 0;
+  const allAttDefs = ctx.blockAttDefs.get(e.blockName) ?? [];
+
+  // Split por alineación: los left/base van como ATTRIB inline normal; los
+  // alineados se emiten como MTEXT en model space después del INSERT, porque
+  // ATTRIB con 72/74 ≠ 0 sufre el bug ODA→DWG (ver emitTextOrMtext) y
+  // Multiline ATTRIB es descartado por ODA File Converter al convertir a DWG.
+  // Trade-off: los labels alineados pierden semántica de atributo (no EATTEDIT),
+  // pero se pueden editar con doble-click al texto como MTEXT standalone.
+  const inlineAttDefs: AttDefEnt[] = [];
+  const overlayAttDefs: AttDefEnt[] = [];
+  for (const a of allAttDefs) {
+    const h = a.hAlign ?? 'left';
+    const v = a.vAlign ?? 'base';
+    if (h === 'left' && v === 'base') inlineAttDefs.push(a);
+    else overlayAttDefs.push(a);
+  }
+
+  const hasAttribs = e.attributes && inlineAttDefs.length > 0;
 
   const { lines, handle: insertHandle } = commonHeaderWithHandle(
     'INSERT', e, ctx, 'AcDbBlockReference',
@@ -327,14 +393,12 @@ function emitInsert(e: InsertEnt, ctx: EmitContext): string[] {
   if (e.rotation !== undefined) lines.push(gn(50, e.rotation));
 
   if (hasAttribs) {
-    for (const attDef of attDefs) {
+    for (const attDef of inlineAttDefs) {
       const value = e.attributes![attDef.tag] ?? attDef.defaultValue;
       const absolutePos: Pt = [
         e.pos[0] + attDef.pos[0] * (e.scaleX ?? 1),
         e.pos[1] + attDef.pos[1] * (e.scaleY ?? 1),
       ];
-      const hCode = H_ALIGN[attDef.hAlign ?? 'left'];
-      const vCode = V_ALIGN[attDef.vAlign ?? 'base'];
       lines.push(g(0, 'ATTRIB'));
       lines.push(g(5, ctx.nextHandle()));
       lines.push(g(330, insertHandle));            // ATTRIB owned by INSERT
@@ -351,22 +415,48 @@ function emitInsert(e: InsertEnt, ctx: EmitContext): string[] {
       lines.push(gn(51, 0));                                  // oblique
       lines.push(g(7, attDef.style ?? ctx.textStyleDefault));
       lines.push(g(71, 0));                                   // generation flags
-      lines.push(g(72, hCode));
+      lines.push(g(72, 0));                                   // hjust = left
       lines.push(gn(11, absolutePos[0] * s));
       lines.push(gn(21, absolutePos[1] * s));
       lines.push(gn(31, 0));
-      lines.push(gn(210, 0), gn(220, 0), gn(230, 1));         // extrusion default
+      lines.push(gn(210, 0), gn(220, 0), gn(230, 1));
       lines.push(g(100, 'AcDbAttribute'));
       lines.push(g(2, attDef.tag));
       lines.push(g(70, 0));                                   // attribute flags
       lines.push(g(73, 0));                                   // field length
-      lines.push(g(74, vCode));                               // vertical justif
+      lines.push(g(74, 0));                                   // vjust = base
     }
     lines.push(g(0, 'SEQEND'));
     lines.push(g(5, ctx.nextHandle()));
-    lines.push(g(330, insertHandle));              // SEQEND owned by INSERT
+    lines.push(g(330, insertHandle));
     lines.push(g(100, 'AcDbEntity'));
     lines.push(g(8, e.layer ?? '0'));
+  }
+
+  // Overlay MTEXT para cada ATTDEF con alineación no-default. Se emite como
+  // entidad standalone en el stream (owner = owner actual del INSERT), con
+  // posición absoluta = INSERT.pos + attDef.pos * scale.
+  if (e.attributes) {
+    for (const attDef of overlayAttDefs) {
+      const value = e.attributes[attDef.tag] ?? attDef.defaultValue;
+      const absolutePos: Pt = [
+        e.pos[0] + attDef.pos[0] * (e.scaleX ?? 1),
+        e.pos[1] + attDef.pos[1] * (e.scaleY ?? 1),
+      ];
+      const mtext: MtextEnt = {
+        kind: 'MTEXT',
+        pos: absolutePos,
+        text: value,
+        height: attDef.height,
+        style: attDef.style,
+        attachmentPoint: textAlignToAttachment(attDef.hAlign ?? 'left', attDef.vAlign ?? 'base'),
+        layer: attDef.layer ?? e.layer,
+        color: attDef.color,
+        linetype: attDef.linetype,
+        lineweight: attDef.lineweight,
+      };
+      lines.push(...emitMtext(mtext, ctx));
+    }
   }
 
   return lines;

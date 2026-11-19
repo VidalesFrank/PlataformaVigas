@@ -63,3 +63,38 @@ export async function convertDxfToDwg(dxfContent: string): Promise<Buffer> {
     await rm(outDir, { recursive: true, force: true }).catch(() => {});
   }
 }
+
+// Conversión inversa — útil para debugging: ver cómo ODA serializó el DWG.
+// Target DXF version ACAD2000 para matchear el formato que emite nuestro motor.
+export async function convertDwgToDxf(dwgContent: Buffer): Promise<string> {
+  const inDir = await mkdtemp(join(tmpdir(), 'oda-in-'));
+  const outDir = await mkdtemp(join(tmpdir(), 'oda-out-'));
+  const inFile = 'input.dwg';
+  const outFile = 'input.dxf';
+
+  try {
+    await writeFile(join(inDir, inFile), dwgContent);
+
+    await execFileAsync(ODA_EXE, [
+      inDir,
+      outDir,
+      'ACAD2000',
+      'DXF',
+      '0',
+      '1',
+      '*.DWG',
+    ], { windowsHide: true, timeout: 30_000 });
+
+    const outPath = join(outDir, outFile);
+    const dxf = await readFile(outPath, 'utf-8').catch(async (err) => {
+      const files = await readdir(outDir).catch(() => []);
+      throw new Error(
+        `ODA no produjo ${outFile}. Contenido de ${outDir}: [${files.join(', ')}]. Error: ${err.message}`,
+      );
+    });
+    return dxf;
+  } finally {
+    await rm(inDir, { recursive: true, force: true }).catch(() => {});
+    await rm(outDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
