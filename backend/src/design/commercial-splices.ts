@@ -129,12 +129,10 @@ export function computeSplicePlan(
   supports:  Support[] = [],
   hookL:     boolean = true,
   hookR:     boolean = true,
+  hookExtra: number  = 0.16,   // material por gancho (m); ver hookLengths() en rebar.ts
 ): SplicePlan {
 
-  // Material extra que consume un gancho estándar en una barra comercial de 9 m
-  // (vertical del doblez - inset horizontal). Debe sumarse a la longitud "recta"
-  // para verificar que la pieza cabe en la varilla.
-  const HOOK_EXTRA = 0.16;
+  const HOOK_EXTRA = hookExtra;
 
   // Caso trivial: la viga cabe en una sola barra comercial — PERO incluyendo ganchos
   const totalExtra = (hookL ? HOOK_EXTRA : 0) + (hookR ? HOOK_EXTRA : 0);

@@ -19,6 +19,7 @@ import type { BeamDesignResult, BarRun, StirrupZone } from '../types/index.js';
 import type { JoistDesignResult } from '../types/joist.types.js';
 import { DxfDocument, DxfBlock } from './dxf-core/index.js';
 import type { Pt, EntityOptions } from './dxf-core/index.js';
+import { hookLengths } from '../design/rebar.js';
 
 // ─── Canvas: proxy que aplica offset a todas las coordenadas ─────────────────
 // Permite reutilizar las funciones de dibujo con offsets distintos (para
@@ -63,8 +64,8 @@ const LAY = {
   PROYECCION: 'CC_PROYECCION',   // líneas auxiliares (dashed)
 } as const;
 
-const DIMSTYLE = 'CC_DIM';
-const DIMSTYLE_SPLICE = 'CC_DIM_SPLICE';   // texto centrado en la línea de cota (traslapos)
+const DIMSTYLE = 'CC_DIM';                 // texto centrado en la línea de cota
+const DIMSTYLE_SPLICE = 'CC_DIM_SPLICE';   // texto centrado en la línea de cota (traslapos, textOverride)
 const TEXTSTYLE = 'CC_TEXT';
 
 // ─── Alturas de texto (metros, antes del escalado) ───────────────────────────
@@ -87,8 +88,9 @@ const BAR_OFF_BOT = 0.14;            // distancia polyline refuerzo bot al borde
 const BAR_SEP     = 0.30;            // separación bastón ↔ barra base
 const LBL_OFF     = 0.00;            // baseline del texto justo sobre el polyline
 const PIECE_SEP   = 0.05;
-const HOOK_H      = 0.20;            // longitud del doblez vertical del gancho
-const HOOK_V      = 0.04;            // inset horizontal dentro del apoyo
+// Pata visible del gancho = 12·db (NSR-10 C.7.1), redondeada a 5 cm por calibre.
+// Se obtiene vía hookLengths(run.bar.diameter).leg — ya no es constante.
+const HOOK_V      = 0.04;            // inset horizontal dentro del apoyo (independiente del db)
 
 // ─── Bloque de título ─────────────────────────────────────────────────────────
 const TITLE_W = 2.20;
@@ -148,7 +150,7 @@ function setupDocument(): DxfDocument {
   // Text style
   doc.addTextStyle({ name: TEXTSTYLE, font: 'romans.shx', fixedHeight: 0 });
 
-  // Dim style estándar (texto encima de la línea)
+  // Dim style estándar (texto centrado sobre la línea de cota)
   doc.addDimStyle({
     name: DIMSTYLE,
     textStyle: TEXTSTYLE,
@@ -161,6 +163,7 @@ function setupDocument(): DxfDocument {
     scaleFactor: 1,
     textColor: 1,
     lineColor: 1,
+    textVerticalAlign: 'centered',
   });
   // Dim style para traslapos (texto centrado sobre la línea)
   doc.addDimStyle({
@@ -494,7 +497,8 @@ function drawSingleBar(
   const x2 = xT + run.to;
   const useHookL = run.hookLeft  ?? (run.from < 0.05);
   const useHookR = run.hookRight ?? (run.to > Lm - 0.05);
-  const hookDy = hookUp ? +HOOK_H : -HOOK_H;
+  const hookLeg = hookLengths(run.bar.diameter).leg;
+  const hookDy  = hookUp ? +hookLeg : -hookLeg;
 
   const verts: { x: number; y: number }[] = [];
   if (useHookL) {
@@ -515,7 +519,7 @@ function drawSingleBar(
   // Etiqueta con la longitud REAL del polyline (incluye ganchos)
   // SIEMPRE por encima del polyline — vAlign:'bottom' → gap de LBL_OFF al polyline
   const actualLen = polylineLength(verts);
-  const label = relabelWithLength(run.label, actualLen);
+  const label     = relabelWithLength(run.label, actualLen);
   const xMid = (x1 + x2) / 2;
   const yLbl = y + LBL_OFF;
   block.text([xMid, yLbl], label, TH, {
@@ -551,7 +555,8 @@ function drawBarWithSplices(
   const lap       = run.lapLength ?? 0;
   const nBar      = run.count;
   const barNum    = run.bar.number;
-  const hookDy    = hookUp ? +HOOK_H : -HOOK_H;
+  const hookLeg   = hookLengths(run.bar.diameter).leg;
+  const hookDy    = hookUp ? +hookLeg : -hookLeg;
 
   pieces.forEach((piece, i) => {
     const x1 = xT + piece.from;

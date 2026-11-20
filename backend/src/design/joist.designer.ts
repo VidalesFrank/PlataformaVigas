@@ -18,7 +18,7 @@ import type {
 import { computeEnvelope } from './envelope.js';
 import { computeDevLength } from './flexure.js';
 import { computeSplicePlan } from './commercial-splices.js';
-import { REBAR } from './rebar.js';
+import { REBAR, hookLengths } from './rebar.js';
 import type { RebarBar } from './rebar.js';
 
 // ─── Constantes ACI ──────────────────────────────────────────────────────────
@@ -211,7 +211,8 @@ function buildBottomBars(
 
   const supsForSplice = supports.map(s => ({ position: s.position, width: s.width }));
   // Corrida inferior continua con ganchos en ambos extremos
-  const spl = computeSplicePlan(L, ld, 'bot', supsForSplice, true, true);
+  const hookMat = hookLengths(bar.diameter).material;
+  const spl = computeSplicePlan(L, ld, 'bot', supsForSplice, true, true, hookMat);
 
   const run: JoistBarRun = {
     bar, count: n,
@@ -296,11 +297,11 @@ function buildTopBars(
 
       const runLen = adjTo - adjFrom;
       const supsForSplice = supports.map(s => ({ position: s.position, width: s.width }));
-      // Material extra por ganchos (ver constantes en dxf.generator / commercial-splices)
-      const HOOK_EXTRA = 0.16;
-      const extra = (hookLeft ? HOOK_EXTRA : 0) + (hookRight ? HOOK_EXTRA : 0);
+      // Material extra por ganchos — 14.5·db redondeado a 5 cm (NSR-10 C.7.1)
+      const hookMat = hookLengths(bar.diameter).material;
+      const extra = (hookLeft ? hookMat : 0) + (hookRight ? hookMat : 0);
       const spl = (runLen + extra) > 9.0
-        ? computeSplicePlan(runLen, ld, 'top', supsForSplice, hookLeft, hookRight)
+        ? computeSplicePlan(runLen, ld, 'top', supsForSplice, hookLeft, hookRight, hookMat)
         : { splicePts: [], lapLength: ld, pieces: [{ from: adjFrom, to: adjTo, length: r2(runLen), isSplice: false }] };
 
       bastones.push({

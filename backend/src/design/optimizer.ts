@@ -10,7 +10,7 @@ import type {
   FlexureZoneResult, LongitudinalLayout, BarRun
 } from '../types/index.js';
 import type { RebarBar } from './rebar.js';
-import { REBAR } from './rebar.js';
+import { REBAR, hookLengths } from './rebar.js';
 import { getZoneExtremes } from './envelope.js';
 import { computeBeta1, computeDevLength } from './flexure.js';
 import { computeSplicePlan } from './commercial-splices.js';
@@ -310,20 +310,20 @@ function spliceForRun(
   ld:   number,
   face: 'top' | 'bot',
   allSupports: { position: number; width: number }[],
+  bar:  RebarBar,
   hookL = true,
   hookR = true,
 ): { splices: number[]; lapLength: number; pieces: { from: number; to: number; length: number; isSplice: boolean }[] } | null {
   const runLen = to - from;
-  // Material consumido por ganchos: 0.16 m por gancho (ver constantes en dxf.generator).
-  // Una barra comercial de 9 m debe cubrir material = runLen + ganchos.
-  const HOOK_EXTRA = 0.16;
-  const extra = (hookL ? HOOK_EXTRA : 0) + (hookR ? HOOK_EXTRA : 0);
+  // Material consumido por cada gancho (14.5·db, redondeado a 5 cm) — NSR-10 C.7.1.
+  const hookMat = hookLengths(bar.diameter).material;
+  const extra = (hookL ? hookMat : 0) + (hookR ? hookMat : 0);
   if (runLen + extra <= 9.0) return null;
   // Convertir apoyos a coordenadas locales
   const localSupports = allSupports
     .filter(s => s.position + s.width > from && s.position < to)
     .map(s => ({ position: Math.max(0, s.position - from), width: s.width }));
-  const spl = computeSplicePlan(runLen, ld, face, localSupports, hookL, hookR);
+  const spl = computeSplicePlan(runLen, ld, face, localSupports, hookL, hookR, hookMat);
   return {
     splices:   spl.splicePts.map(p => p + from),
     lapLength: spl.lapLength,
@@ -365,8 +365,9 @@ function buildLayout(
 
   // Sin envolvente — mostrar corrida completa con traslapos (fallback)
   if (!envelope || envelope.length === 0) {
-    const splTop  = computeSplicePlan(L, ldT, 'top', supsForSplice, true, true);
-    const splBot  = computeSplicePlan(L, ldB, 'bot', supsForSplice, true, true);
+    const hookMat = hookLengths(bar.diameter).material;
+    const splTop  = computeSplicePlan(L, ldT, 'top', supsForSplice, true, true, hookMat);
+    const splBot  = computeSplicePlan(L, ldB, 'bot', supsForSplice, true, true, hookMat);
     const lyrBase = assignLayers(baseCount, nL1);
     topBars.push({ bar, count: baseCount, from: 0, to: L, isBase: true,
       hookLeft: true, hookRight: true, layers: lyrBase,
@@ -391,7 +392,7 @@ function buildLayout(
     const ld = face === 'top' ? ldT : ldB;
 
     // 1. CORRIDA: una sola barra de punta a punta con empalmes comerciales
-    const splCorr  = spliceForRun(0, L, ld, face, supsForSplice);
+    const splCorr  = spliceForRun(0, L, ld, face, supsForSplice, bar);
     const lyrCorr  = assignLayers(baseCount, nL1);
     bars.push({
       bar, count: baseCount, from: 0, to: L, isBase: true,
@@ -420,7 +421,7 @@ function buildLayout(
       const adjFrom = rawFrom <= 1e-6 ? rawFrom : Math.max(0, snapFloor5cm(rawFrom));
       const adjTo   = rawTo   >= L - 1e-6 ? rawTo : Math.min(L, snapCeil5cm(rawTo));
       const layers = assignLayers(nBast, nL1);
-      const splBast = spliceForRun(adjFrom, adjTo, ld, face, supsForSplice, hookL, hookR);
+      const splBast = spliceForRun(adjFrom, adjTo, ld, face, supsForSplice, bar, hookL, hookR);
       rawBastones.push({
         bar, count: nBast, from: adjFrom, to: adjTo, isBase: false,
         hookLeft: hookL, hookRight: hookR, layers,
@@ -451,7 +452,7 @@ function buildLayout(
         last.layers    = assignLayers(last.count, nL1);
         last.label     = layerLabel(last.count, bar, last.layers, last.to - last.from);
         // Recalcular traslapo si la barra fusionada supera 9 m (considerando ganchos)
-        const splMerged = spliceForRun(last.from, last.to, ld, face, supsForSplice, last.hookLeft ?? false, last.hookRight ?? false);
+        const splMerged = spliceForRun(last.from, last.to, ld, face, supsForSplice, bar, last.hookLeft ?? false, last.hookRight ?? false);
         if (splMerged) {
           last.splices   = splMerged.splices;
           last.lapLength = splMerged.lapLength;

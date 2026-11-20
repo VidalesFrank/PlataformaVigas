@@ -17,6 +17,25 @@ export const REBAR: RebarBar[] = [
 // Estribo de confinamiento — usualmente #3 o #4
 export const STIRRUP_BARS = REBAR.filter(b => [3, 4].includes(b.number));
 
+// ─── Ganchos estándar 90° NSR-10 C.7.1 ──────────────────────────────────────
+//
+// Devuelve las longitudes del gancho en METROS, redondeadas al múltiplo
+// superior de 5 cm (práctica de taller: nunca cortar menos del mínimo NSR-10).
+//
+//   · leg      = 12·db  → pata visible (lo que se dibuja y se cota en el plano)
+//   · material = 14.5·db → consumo de material incluyendo el arco del doblez,
+//                          sólo para verificar que la pieza cabe en la barra
+//                          comercial de 9 m.
+//
+export function hookLengths(db_mm: number): { leg: number; material: number } {
+  const dbM     = db_mm / 1000;
+  const roundUp = (x: number) => Math.ceil(x / 0.05) * 0.05;
+  return {
+    leg:      roundUp(12   * dbM),
+    material: roundUp(14.5 * dbM),
+  };
+}
+
 // ─── Selección automática de barras ─────────────────────────────────────────
 //
 // Dado As_req (mm²) y el ancho disponible (mm), selecciona la combinación
