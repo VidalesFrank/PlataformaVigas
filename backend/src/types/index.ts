@@ -8,6 +8,22 @@ export interface EtabsModel {
   loadCases: string[];
   forces: Map<number, BeamForceRecord[]>;          // key = uniqueName del elemento
   elementStations: Map<number, ElementStationInfo>; // estaciones primera y última por elemento
+  gridLines: GridLines;                            // ejes con nombre tomados de ETABS
+}
+
+// ─── Ejes de grilla ETABS ────────────────────────────────────────────────────
+// Un "eje X" tiene coordenada X constante (línea vertical en planta); su nombre
+// suele ser numérico ("2", "3", "4"). Un "eje Y" tiene coordenada Y constante
+// (línea horizontal); su nombre suele ser alfabético ("A", "B", "C"). Las vigas
+// que corren en dirección X (planta horizontal) *van sobre* un eje Y → se
+// nombran V-A, V-B… Las vigas en dirección Y van sobre un eje X → V-2, V-3…
+export interface GridLine {
+  id: string;        // nombre del eje tal como lo dibuja ETABS ("A", "3")
+  ordinate: number;  // coordenada constante del eje (m)
+}
+export interface GridLines {
+  x: GridLine[];     // líneas con X=const (vigas en dir Y pasan sobre estos)
+  y: GridLine[];     // líneas con Y=const (vigas en dir X pasan sobre estos)
 }
 
 // Posición de la cara del apoyo izquierdo y derecho dentro del elemento
@@ -68,6 +84,8 @@ export interface SupportInfo {
 
 export interface BeamGroup {
   id: string;
+  name: string;                 // "V-A", "V-3" — derivado del eje ETABS por el que pasa
+  axisLabel: string;            // "A", "3" — nombre del eje o "" si fuera de la grilla
   story: string;
   direction: BeamDirection;
   axisValue: number;
@@ -222,6 +240,8 @@ export interface FrameElementSummary {
 export interface ParsedModelResponse {
   model: EtabsModelSummary;
   beamGroups: BeamGroupSummary[];
+  diagonalBeamGroups: BeamGroupSummary[];  // vigas inclinadas (rampas, cubierta) — fuera del despiece por defecto
+  gridLines: GridLines;
   loadCases: string[];
   frameElements: FrameElementSummary[];
 }
@@ -234,6 +254,8 @@ export interface EtabsModelSummary {
 
 export interface BeamGroupSummary {
   id: string;
+  name: string;         // "V-A", "V-3", "V-S/E-1" (sin eje)
+  axisLabel: string;    // "A", "3" — "" si no mapea a eje
   story: string;
   direction: BeamDirection;
   totalLength: number;

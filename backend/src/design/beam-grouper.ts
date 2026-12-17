@@ -1,7 +1,8 @@
-import type { BeamElement, BeamGroup, BeamDirection, EtabsModel, Joint, SupportInfo } from '../types/index.js';
+import type { BeamElement, BeamGroup, BeamDirection, EtabsModel, Joint, SupportInfo, GridLines } from '../types/index.js';
 
 const TOLERANCE = 0.05;        // m — colinealidad
 const SUPPORT_TOL = 0.03;      // m — un face offset ≥ 3 cm indica columna/muro real
+const AXIS_SNAP_TOL = 0.5;     // m — máximo offset entre eje del grupo y gridLine para asignar nombre
 
 // ─── Agrupar elementos Frame colineales en vigas reales ───────────────────────
 export function groupBeamElements(model: EtabsModel): BeamGroup[] {
@@ -17,11 +18,117 @@ export function groupBeamElements(model: EtabsModel): BeamGroup[] {
     if (group) groups.push(group);
   }
 
+  // Asignar nombres "V-<eje>" usando los gridLines de ETABS. Si dos grupos
+  // caen sobre el mismo eje (mismo story + mismo axisLabel), se agrega sufijo
+  // incremental (V-A, V-A', V-A'') por orden del axisValue para que el
+  // ingeniero los distinga aunque ETABS los haya modelado paralelos.
+  assignGroupNames(groups, model.gridLines);
+
   return groups.sort((a, b) => {
     const s = a.story.localeCompare(b.story);
     if (s !== 0) return s;
     return a.id.localeCompare(b.id);
   });
+}
+
+// ─── Nombres "V-<eje>" / "N-<n>" con dedup por eje repetido en el mismo piso ──
+//
+// Convención (NSR-10 Colombia, pedida por el ingeniero):
+//   · VIGAS (prefijo V): nombre = eje de la grilla ETABS por el que pasan.
+//       - En dirección X → eje perpendicular es alfabético (A, B, C…) → V-A, V-B
+//       - En dirección Y → eje perpendicular es numérico (1, 2, 3…)   → V-2, V-3
+//   · NERVIOS (prefijo N): numerados secuencialmente por dirección+piso,
+//       siguiendo la convención del eje al que son paralelos:
+//       - Dirección X (paralelo a ejes X numéricos)   → N-1, N-2, N-3…
+//       - Dirección Y (paralelo a ejes Y alfabéticos) → N-A, N-B, N-C…
+//
+// Clasificación viga/nervio: por prefijo del sectionName (ETABS no distingue
+// nervios de vigas en su `designType`, que es "Beam" para ambos). Se usa el
+// prefijo convencional del nombre de sección: "V_…" = viga, "N_…" = nervio.
+// Fallback: ancho < 0.15 m → nervio.
+function assignGroupNames(groups: BeamGroup[], gridLines: GridLines): void {
+  // Paso 1: clasificar + nombrar inicialmente
+  for (const g of groups) {
+    const isJoist = classifyAsJoist(g);
+    const { axisLabel } = resolveAxisLabel(g, gridLines);
+    g.axisLabel = axisLabel;
+
+    if (!isJoist) {
+      // Viga: nombre por eje de la grilla; sin match claro → V-SE+ordenada
+      g.name = axisLabel
+        ? `V-${axisLabel}`
+        : `V-SE${round1(g.axisValue)}`;
+    }
+    // Los nervios se numeran en el paso 2 (requiere orden por story+dir+axisValue)
+  }
+
+  // Paso 2: dedup por (story, axisLabel) para VIGAS. Si dos vigas distintas
+  // caen sobre el mismo eje (vigas de borde paralelas en ETABS) la 2ª/3ª
+  // llevan sufijo ' / '' para distinguirlas.
+  const byKey = new Map<string, BeamGroup[]>();
+  for (const g of groups) {
+    if (classifyAsJoist(g)) continue;
+    if (!g.axisLabel) continue;
+    const key = `${g.story}||${g.axisLabel}`;
+    const arr = byKey.get(key) ?? [];
+    arr.push(g);
+    byKey.set(key, arr);
+  }
+  for (const arr of byKey.values()) {
+    if (arr.length < 2) continue;
+    arr.sort((a, b) => a.axisValue - b.axisValue);
+    for (let i = 1; i < arr.length; i++) {
+      arr[i].name = `V-${arr[i].axisLabel}${"'".repeat(i)}`;
+    }
+  }
+
+  // Paso 3: NERVIOS numerados secuencialmente por (story, direction). N-1 para
+  // dir X (sigue convención numérica), N-A para dir Y (convención alfabética).
+  const joistBuckets = new Map<string, BeamGroup[]>();
+  for (const g of groups) {
+    if (!classifyAsJoist(g)) continue;
+    const key = `${g.story}||${g.direction}`;
+    const arr = joistBuckets.get(key) ?? [];
+    arr.push(g);
+    joistBuckets.set(key, arr);
+  }
+  for (const [key, arr] of joistBuckets) {
+    arr.sort((a, b) => a.axisValue - b.axisValue);
+    const direction = key.split('||')[1] as BeamDirection;
+    arr.forEach((g, idx) => {
+      g.name = direction === 'X'
+        ? `N-${idx + 1}`                        // paralelos a ejes numéricos
+        : `N-${String.fromCharCode(65 + idx)}`; // paralelos a ejes alfabéticos: A, B, C...
+    });
+  }
+}
+
+// Determina si un BeamGroup es NERVIO (vs viga) por prefijo de sección o ancho.
+function classifyAsJoist(g: BeamGroup): boolean {
+  const name = (g.section.name ?? '').trim();
+  if (/^N[_\s-]/i.test(name)) return true;   // "N_0.10x0.40"
+  if (/^V[_\s-]/i.test(name)) return false;  // "V_0.30x0.40"
+  return g.section.width < 0.15;              // fallback por ancho
+}
+
+function round1(v: number): number { return Math.round(v * 10) / 10; }
+
+function resolveAxisLabel(
+  g: BeamGroup,
+  gridLines: GridLines,
+): { axisLabel: string; dxFromAxis: number } {
+  // Vigas en dirección X van sobre un eje tipo "Y" (línea con y=const)
+  const candidates = g.direction === 'X' ? gridLines.y : g.direction === 'Y' ? gridLines.x : [];
+  if (candidates.length === 0) return { axisLabel: '', dxFromAxis: Infinity };
+  let best = candidates[0];
+  let bestDx = Math.abs(best.ordinate - g.axisValue);
+  for (let i = 1; i < candidates.length; i++) {
+    const dx = Math.abs(candidates[i].ordinate - g.axisValue);
+    if (dx < bestDx) { best = candidates[i]; bestDx = dx; }
+  }
+  return bestDx <= AXIS_SNAP_TOL
+    ? { axisLabel: best.id, dxFromAxis: bestDx }
+    : { axisLabel: '', dxFromAxis: bestDx };
 }
 
 // ─── Cadena de frames colineales consecutivos ────────────────────────────────
@@ -207,6 +314,8 @@ function buildGroup(
 
   return {
     id,
+    name: '',          // se completa en assignGroupNames()
+    axisLabel: '',     // idem
     story: firstElem.story,
     direction: dir,
     axisValue,

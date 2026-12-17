@@ -35,6 +35,9 @@ router.post('/', (req: Request, res: Response): void => {
     customBeamGroups?: Array<{ id: string; name: string; story: string; frameIds: number[]; sectionName: string }>;
     beamNames?: Record<string, string>;
     sectionOverrides?: Record<string, { bCm: number; hCm: number }>;
+    // Overrides por grupo: cada entrada se aplica a los grupos que la listen.
+    // Pensado para diseñar nervios con combos de gravedad distintos a los de vigas.
+    casesByGroupId?: Record<string, string[]>;
   };
 
   const config: ProjectConfig = {
@@ -48,6 +51,7 @@ router.post('/', (req: Request, res: Response): void => {
   const incomingCustom = body.customBeamGroups ?? [];
   const beamNames      = body.beamNames ?? {};
   const sectionOverrides = body.sectionOverrides ?? {};
+  const casesByGroupId  = body.casesByGroupId ?? {};
 
   if (!config.selectedCases?.length) {
     res.status(400).json({ error: 'Seleccione al menos una combinación de carga' });
@@ -89,10 +93,13 @@ router.post('/', (req: Request, res: Response): void => {
       ...Object.fromEntries(incomingCustom.map(cg => [cg.id, cg.name])),
     };
 
-    // 6. Diseñar
-    const results: BeamDesignResult[] = allGroupsToDesign.map(g =>
-      designBeam(applySection(g, sectionOverrides), currentModel!, config)
-    );
+    // 6. Diseñar — cada grupo puede llevar su propio set de combinaciones
+    //    (p. ej. nervios con sólo gravedad; vigas con envolvente completa).
+    const results: BeamDesignResult[] = allGroupsToDesign.map(g => {
+      const cases = casesByGroupId[g.id] ?? config.selectedCases;
+      const cfg: ProjectConfig = { ...config, selectedCases: cases };
+      return designBeam(applySection(g, sectionOverrides), currentModel!, cfg);
+    });
     lastDesignResults = results;
     lastNameMap = nameMap;
 

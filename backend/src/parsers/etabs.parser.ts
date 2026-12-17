@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import type {
-  EtabsModel, Joint, BeamSection, BeamElement, BeamForceRecord, ElementStationInfo
+  EtabsModel, Joint, BeamSection, BeamElement, BeamForceRecord, ElementStationInfo,
+  GridLines, GridLine,
 } from '../types/index.js';
 
 // ─── Leer hoja → array de arrays ─────────────────────────────────────────────
@@ -41,7 +42,36 @@ export function parseEtabsFile(buffer: Buffer): EtabsModel {
   // 6. Pisos únicos
   const stories = [...new Set(beamElements.map(e => e.story))].sort();
 
-  return { stories, joints, sections, beamElements, loadCases, forces, elementStations };
+  // 7. Ejes con nombre (opcional — si la hoja no está, devuelve listas vacías)
+  const gridLines = parseGridLines(wb);
+
+  return { stories, joints, sections, beamElements, loadCases, forces, elementStations, gridLines };
+}
+
+// ─── Grid Lines con nombres de ETABS ─────────────────────────────────────────
+// Lee la hoja "Grid Definitions - Grid Lines". Cada fila tiene columnas:
+//   Name (sistema de grilla, p.ej. "G1"), Grid Line Type ("X (Cartesian)" o
+//   "Y (Cartesian)"), ID (nombre del eje — "A", "3"), Ordinate (coord m).
+// Las líneas tipo "X" tienen x=ordinate constante (son verticales en planta);
+// las "Y" tienen y=ordinate constante (horizontales).
+function parseGridLines(wb: XLSX.WorkBook): GridLines {
+  const sheetName = 'Grid Definitions - Grid Lines';
+  if (!wb.Sheets[sheetName]) return { x: [], y: [] };
+  const rows = dataRows(readSheet(wb, sheetName));
+  const x: GridLine[] = [];
+  const y: GridLine[] = [];
+  for (const r of rows) {
+    const row = r as unknown[];
+    const type = str(row[1]);
+    const id = str(row[2]);
+    const ordinate = row[3] == null ? NaN : Number(row[3]);
+    if (!id || !isFinite(ordinate)) continue;
+    if (type.startsWith('X')) x.push({ id, ordinate });
+    else if (type.startsWith('Y')) y.push({ id, ordinate });
+  }
+  x.sort((a, b) => a.ordinate - b.ordinate);
+  y.sort((a, b) => a.ordinate - b.ordinate);
+  return { x, y };
 }
 
 function parseJoints(wb: XLSX.WorkBook): Map<number, Joint> {

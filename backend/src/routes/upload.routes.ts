@@ -26,25 +26,40 @@ router.post('/', upload.single('file'), (req: Request, res: Response): void => {
   try {
     currentBuffer = req.file.buffer;
     const model  = parseEtabsFile(req.file.buffer);
-    const groups = groupBeamElements(model);
+    const allGroups = groupBeamElements(model);
+
+    // Separar diagonales (rampas, faldones de cubierta) de las vigas planas.
+    // Las diagonales siguen disponibles — vuelven en diagonalBeamGroups — pero
+    // no entran al despiece por defecto porque confunden el conteo de vigas.
+    const groups = allGroups.filter(g => g.direction !== 'diagonal');
+    const diagonalGroups = allGroups.filter(g => g.direction === 'diagonal');
 
     setCurrentModel(model);
     setCurrentGroups(groups);
 
-    const beamGroups: BeamGroupSummary[] = groups.map(g => ({
-      id: g.id, story: g.story, direction: g.direction,
-      totalLength: g.totalLength, elementCount: g.elements.length,
-      sectionName: g.section.name, sectionDepth: g.section.depth,
-      sectionWidth: g.section.width, fc: g.section.fc,
+    const toSummary = (g: typeof allGroups[number]): BeamGroupSummary => ({
+      id: g.id,
+      name: g.name,
+      axisLabel: g.axisLabel,
+      story: g.story,
+      direction: g.direction,
+      totalLength: g.totalLength,
+      elementCount: g.elements.length,
+      sectionName: g.section.name,
+      sectionDepth: g.section.depth,
+      sectionWidth: g.section.width,
+      fc: g.section.fc,
       startCoord: g.nodeCoords[0],
       endCoord: g.nodeCoords[g.nodeCoords.length - 1],
-    }));
+    });
+    const beamGroups: BeamGroupSummary[] = groups.map(toSummary);
+    const diagonalBeamGroups: BeamGroupSummary[] = diagonalGroups.map(toSummary);
 
     const frameElements: FrameElementSummary[] = model.beamElements.map(e => {
       const jI = model.joints.get(e.ptI);
       const jJ = model.joints.get(e.ptJ);
       const sec = model.sections.get(e.sectionName);
-      const autoGroup = groups.find(g => g.elements.some(el => el.uniqueName === e.uniqueName));
+      const autoGroup = allGroups.find(g => g.elements.some(el => el.uniqueName === e.uniqueName));
       return {
         uniqueName: e.uniqueName, story: e.story, label: e.label,
         sectionName: e.sectionName, designType: sec?.designType ?? 'Beam',
@@ -63,6 +78,8 @@ router.post('/', upload.single('file'), (req: Request, res: Response): void => {
         })),
       },
       beamGroups,
+      diagonalBeamGroups,
+      gridLines: model.gridLines,
       loadCases: model.loadCases,
       frameElements,
     };
